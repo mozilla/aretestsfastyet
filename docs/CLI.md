@@ -859,7 +859,7 @@ job's duration, the other to a broken download. Neither is a data-generation
 bug.
 
 `--json` shape: `{ revision, pushId, jobCount, failedJobCount, profilesRead,
-readPassingJobs, passingTestJobCount, unblamedJobCount, otherFailedJobs[],
+readPassingJobs, passingTestJobCount, unblamedJobCount, unblamedJobs[], otherFailedJobs[],
 permaFails[], knownIntermittents[], newIntermittents[] }`. Each failure carries
 `failureCount` — the failing executions the sections are ordered by —
 `permaFailingConfigs[]` — the configurations it failed every run of — and

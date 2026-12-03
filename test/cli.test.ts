@@ -4919,6 +4919,27 @@ test('try counts a failed test job whose profile yielded nothing as unblamed', a
     assert.equal(result['unblamedJobCount'], 1);
 });
 
+test('try lists the unblamed jobs, and prints them under --task-ids', async () => {
+    const run1 = async (extra: string[]) => {
+        const streams = captureStreams();
+        await run({
+            argv: ['try', 'abcdef123456', ...extra],
+            streams,
+            source: fixtureSource(),
+            cache: diskCache({ directory: join(tmpdir(), 'fx-tests-never-used'), ttlMs: 0 }),
+            treeherder: fakeTreeherder([job('test-linux/opt-xpcshell', 'TASK1', 'testfailed')]),
+            fetchUrl: profileFetcher({}),
+        });
+        return streams.stdout;
+    };
+    const result = json(await run1(['--json']));
+    const jobs = result['unblamedJobs'] as { jobName: string; taskId: string }[];
+    assert.equal(jobs.length, result['unblamedJobCount']);
+    assert.equal(jobs[0]?.taskId, 'TASK1');
+    assert.match(await run1(['--task-ids']), /UNATTRIBUTED FAILED JOBS \(1\)[\s\S]*TASK1\.\d+/);
+    assert.doesNotMatch(await run1([]), /UNATTRIBUTED FAILED JOBS/);
+});
+
 /**
  * A job killed for exceeding `maxRunTime` leaves a *streamed* profile, and
  * saying it "could not be read" points the reader at the wrong problem.
