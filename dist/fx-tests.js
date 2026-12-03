@@ -11960,7 +11960,10 @@ var TRY_OPTIONS = {
     placeholder: "<path>",
     describe: "Report one test per configuration: ran/pass/fail/skip/timeout. Needs --all-jobs for the pass counts."
   },
-  "task-ids": { type: "boolean", describe: "Print the task IDs behind each failure." },
+  "task-ids": {
+    type: "boolean",
+    describe: "Print the task IDs behind each failure, and list the unattributed failed jobs."
+  },
   profiles: { type: "boolean", describe: "Print raw profile artifact URLs." },
   messages: {
     type: "boolean",
@@ -12112,7 +12115,8 @@ async function runTry(context, args) {
   const blamed = new Set(
     timings.filter((timing) => isFailureStatus(timing.status)).map(runKeyOf)
   );
-  const unblamedJobCount = failedTestJobs.filter((job) => !blamed.has(runKeyOf(job))).length;
+  const unblamedJobList = failedTestJobs.filter((job) => !blamed.has(runKeyOf(job)));
+  const unblamedJobCount = unblamedJobList.length;
   const result = {
     revision: push.revision,
     pushId: push.pushId,
@@ -12124,6 +12128,12 @@ async function runTry(context, args) {
     readPassingJobs,
     passingTestJobCount: successfulTestJobs.length,
     unblamedJobCount,
+    unblamedJobs: unblamedJobList.map((job) => ({
+      jobName: job.jobName,
+      taskId: job.taskId,
+      retryId: job.retryId,
+      result: job.result
+    })),
     otherFailedJobs: otherFailedJobs.map((job) => ({
       jobName: job.jobName,
       taskId: job.taskId,
@@ -12144,12 +12154,19 @@ async function runTry(context, args) {
   const limit = context.globals.limit ?? DEFAULT_LIMIT8;
   emit(
     context,
-    context.globals.format === "markdown" ? renderMarkdown9(result, limit, boolOption(args, "perma-only"), boolOption(args, "other-jobs")) : renderText9(
+    context.globals.format === "markdown" ? renderMarkdown9(
       result,
       limit,
       boolOption(args, "perma-only"),
       boolOption(args, "other-jobs"),
-      boolOption(args, "messages")
+      boolOption(args, "task-ids")
+    ) : renderText9(
+      result,
+      limit,
+      boolOption(args, "perma-only"),
+      boolOption(args, "other-jobs"),
+      boolOption(args, "messages"),
+      boolOption(args, "task-ids")
     )
   );
 }
@@ -12718,7 +12735,19 @@ function otherFailedJobLines(result, limit, otherJobs) {
     moreLine(result.otherFailedJobs.length, shown.length)
   ].filter((line) => line !== null);
 }
-function renderText9(result, limit, permaOnly, otherJobs, allMessages) {
+function unblamedJobLines(result, limit, taskIds) {
+  if (!taskIds || result.unblamedJobs.length === 0) return [];
+  const shown = applyLimit(result.unblamedJobs, limit);
+  return [
+    "",
+    `UNATTRIBUTED FAILED JOBS (${result.unblamedJobs.length})`,
+    ...shown.map(
+      (job) => `  ${job.result.padEnd(10)} ${job.jobName}  ${job.taskId}.${job.retryId}`
+    ),
+    moreLine(result.unblamedJobs.length, shown.length)
+  ].filter((line) => line !== null);
+}
+function renderText9(result, limit, permaOnly, otherJobs, allMessages, taskIds) {
   const lines = [];
   lines.push(
     `Try push ${result.revision.slice(0, 12)} (${result.project}) \u2014 ${result.jobCount} jobs, ${result.failedJobCount} failed`
@@ -12734,6 +12763,7 @@ function renderText9(result, limit, permaOnly, otherJobs, allMessages) {
         `${result.unblamedJobCount} failed test jobs had no test-level failure attributed to them (harness crash, or no profile).`
       );
     }
+    lines.push(...unblamedJobLines(result, limit, taskIds));
     lines.push(...otherFailedJobLines(result, limit, otherJobs));
     return joinLines(lines);
   }
@@ -12774,7 +12804,9 @@ function renderText9(result, limit, permaOnly, otherJobs, allMessages) {
       "  to them \u2014 a harness crash, or a profile that could not be read. Check them on"
     );
     lines.push("  Treeherder; this command cannot say what failed in them.");
+    if (!taskIds) lines.push("  --task-ids lists them.");
   }
+  lines.push(...unblamedJobLines(result, limit, taskIds));
   lines.push(...otherFailedJobLines(result, limit, otherJobs));
   return joinLines(lines);
 }
@@ -12924,7 +12956,7 @@ function provenanceLines(failure, indent) {
   }
   return lines;
 }
-function renderMarkdown9(result, limit, permaOnly, otherJobs) {
+function renderMarkdown9(result, limit, permaOnly, otherJobs, taskIds) {
   const lines = [];
   lines.push(heading(`Try push ${result.revision.slice(0, 12)} (${result.project})`, 1));
   lines.push("");
@@ -12990,6 +13022,21 @@ function renderMarkdown9(result, limit, permaOnly, otherJobs) {
       )
     );
     lines.push(moreLine2(failures.length, shown.length));
+  }
+  if (taskIds && result.unblamedJobs.length > 0) {
+    lines.push("");
+    lines.push(heading(`Unattributed failed jobs (${result.unblamedJobs.length})`));
+    lines.push("");
+    lines.push(
+      ...table2(
+        [{ header: "Result" }, { header: "Job" }, { header: "Task" }],
+        applyLimit(result.unblamedJobs, limit).map((job) => [
+          job.result,
+          job.jobName,
+          `${job.taskId}.${job.retryId}`
+        ])
+      )
+    );
   }
   if (otherJobs && result.otherFailedJobs.length > 0) {
     lines.push("");
@@ -13184,7 +13231,7 @@ var REJECTED_GLOBALS = Object.fromEntries(
 var PLANNED_COMMANDS = {};
 function version() {
   if (true) {
-    return "2026.11.15 23:10 UTC";
+    return "2026.12.03 10:58 UTC";
   }
   try {
     const root = dirname(dirname(fileURLToPath(import.meta.url)));

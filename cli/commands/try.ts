@@ -132,7 +132,10 @@ export const TRY_OPTIONS: OptionSpecs = {
             'Report one test per configuration: ran/pass/fail/skip/timeout. ' +
             'Needs --all-jobs for the pass counts.',
     },
-    'task-ids': { type: 'boolean', describe: 'Print the task IDs behind each failure.' },
+    'task-ids': {
+        type: 'boolean',
+        describe: 'Print the task IDs behind each failure, and list the unattributed failed jobs.',
+    },
     profiles: { type: 'boolean', describe: 'Print raw profile artifact URLs.' },
     messages: {
         type: 'boolean',
@@ -391,6 +394,12 @@ export interface TryJson {
     passingTestJobCount: number;
     /** Failed test jobs whose profile yielded no test-level failure. */
     unblamedJobCount: number;
+    /**
+     * The jobs behind `unblamedJobCount`. `taskId.retryId` is what `fx-tests
+     * task` takes, to read the job's own profile — where a sanitizer report or
+     * a harness crash is recorded.
+     */
+    unblamedJobs: { jobName: string; taskId: string; retryId: number; result: string }[];
     /** Jobs that failed but are not test jobs — builds, lint. */
     otherFailedJobs: { jobName: string; taskId: string; result: string }[];
     permaFails: TryFailure[];
@@ -627,7 +636,8 @@ export async function runTry(context: CommandContext, args: ParsedArgs): Promise
     // `runKeyOf` on the job, not a hand-written template: the key has to be the
     // one the timings were mapped through above, and this line spelled it out
     // itself only because the CLI's `runKeyOf` used to take a `TestTiming`.
-    const unblamedJobCount = failedTestJobs.filter((job) => !blamed.has(runKeyOf(job))).length;
+    const unblamedJobList = failedTestJobs.filter((job) => !blamed.has(runKeyOf(job)));
+    const unblamedJobCount = unblamedJobList.length;
 
     const result: TryJson = {
         revision: push.revision,
@@ -640,6 +650,12 @@ export async function runTry(context: CommandContext, args: ParsedArgs): Promise
         readPassingJobs,
         passingTestJobCount: successfulTestJobs.length,
         unblamedJobCount,
+        unblamedJobs: unblamedJobList.map((job) => ({
+            jobName: job.jobName,
+            taskId: job.taskId,
+            retryId: job.retryId,
+            result: job.result,
+        })),
         otherFailedJobs: otherFailedJobs.map((job) => ({
             jobName: job.jobName,
             taskId: job.taskId,
@@ -662,13 +678,20 @@ export async function runTry(context: CommandContext, args: ParsedArgs): Promise
     emit(
         context,
         context.globals.format === 'markdown'
-            ? renderMarkdown(result, limit, boolOption(args, 'perma-only'), boolOption(args, 'other-jobs'))
+            ? renderMarkdown(
+                  result,
+                  limit,
+                  boolOption(args, 'perma-only'),
+                  boolOption(args, 'other-jobs'),
+                  boolOption(args, 'task-ids')
+              )
             : renderText(
                   result,
                   limit,
                   boolOption(args, 'perma-only'),
                   boolOption(args, 'other-jobs'),
-                  boolOption(args, 'messages')
+                  boolOption(args, 'messages'),
+                  boolOption(args, 'task-ids')
               )
     );
     // Exit 0 regardless of what was found: `CLI.md` is explicit that the
@@ -1749,13 +1772,32 @@ function otherFailedJobLines(result: TryJson, limit: number, otherJobs: boolean)
     ].filter((line): line is string => line !== null);
 }
 
+/**
+ * The failed test jobs no test-level failure was attributed to, listed under
+ * `--task-ids`. Each is printed as `taskId.retryId`, which `fx-tests task`
+ * takes as-is.
+ */
+function unblamedJobLines(result: TryJson, limit: number, taskIds: boolean): string[] {
+    if (!taskIds || result.unblamedJobs.length === 0) return [];
+    const shown = applyLimit(result.unblamedJobs, limit);
+    return [
+        '',
+        `UNATTRIBUTED FAILED JOBS (${result.unblamedJobs.length})`,
+        ...shown.map(
+            (job) => `  ${job.result.padEnd(10)} ${job.jobName}  ${job.taskId}.${job.retryId}`
+        ),
+        moreLine(result.unblamedJobs.length, shown.length),
+    ].filter((line): line is string => line !== null);
+}
+
 /** Plain text, as `CLI.md` lays it out. */
 function renderText(
     result: TryJson,
     limit: number,
     permaOnly: boolean,
     otherJobs: boolean,
-    allMessages: boolean
+    allMessages: boolean,
+    taskIds: boolean
 ): string {
     const lines: (string | null)[] = [];
     lines.push(
@@ -1779,6 +1821,7 @@ function renderText(
                     `attributed to them (harness crash, or no profile).`
             );
         }
+        lines.push(...unblamedJobLines(result, limit, taskIds));
         lines.push(...otherFailedJobLines(result, limit, otherJobs));
         return joinLines(lines);
     }
@@ -1822,8 +1865,10 @@ function renderText(
             '  to them — a harness crash, or a profile that could not be read. Check them on'
         );
         lines.push('  Treeherder; this command cannot say what failed in them.');
+        if (!taskIds) lines.push('  --task-ids lists them.');
     }
 
+    lines.push(...unblamedJobLines(result, limit, taskIds));
     lines.push(...otherFailedJobLines(result, limit, otherJobs));
 
     return joinLines(lines);
@@ -2045,7 +2090,8 @@ function renderMarkdown(
     result: TryJson,
     limit: number,
     permaOnly: boolean,
-    otherJobs: boolean
+    otherJobs: boolean,
+    taskIds: boolean
 ): string {
     const lines: (string | null)[] = [];
     lines.push(md.heading(`Try push ${result.revision.slice(0, 12)} (${result.project})`, 1));
@@ -2117,6 +2163,22 @@ function renderMarkdown(
             )
         );
         lines.push(md.moreLine(failures.length, shown.length));
+    }
+
+    if (taskIds && result.unblamedJobs.length > 0) {
+        lines.push('');
+        lines.push(md.heading(`Unattributed failed jobs (${result.unblamedJobs.length})`));
+        lines.push('');
+        lines.push(
+            ...md.table(
+                [{ header: 'Result' }, { header: 'Job' }, { header: 'Task' }],
+                applyLimit(result.unblamedJobs, limit).map((job) => [
+                    job.result,
+                    job.jobName,
+                    `${job.taskId}.${job.retryId}`,
+                ])
+            )
+        );
     }
 
     if (otherJobs && result.otherFailedJobs.length > 0) {
