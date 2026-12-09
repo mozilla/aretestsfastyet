@@ -77,9 +77,12 @@
 
 import { type DecodedTimingFile, type RunEntry } from '../lib/formats/decode.ts';
 import { formatDurationMs } from '../lib/model/duration.ts';
+import { type Harness, isHarness } from '../lib/model/harness.ts';
 import { extractPlatform } from '../lib/model/job-name.ts';
 import { classifyStatus } from '../lib/model/status.ts';
+import { searchfoxUrl } from '../lib/links.ts';
 import { displaySkipMessage, skipReason } from '../lib/model/skips.ts';
+import { splitTestPath } from '../lib/model/wpt-path.ts';
 import { type ConfigCoverage, coverageOf } from '../lib/query/coverage.ts';
 import {
     type TestIssue,
@@ -596,20 +599,31 @@ export function displayVariantOf(mappings: DisplayMappings, jobName: string): st
     return variant;
 }
 
+/** The harness's word in a job name. A wpt job says `web-platform-tests`, never `wpt`. */
+const JOB_TOKENS: Readonly<Record<Harness, string>> = {
+    xpcshell: 'xpcshell',
+    mochitest: 'mochitest',
+    wpt: 'web-platform-tests',
+};
+
 /**
  * A job variant as the page labels it, without the harness the page header
  * already names: `opt-mochitest-browser-chrome` is `opt browser-chrome` on a
  * mochitest's page, `debug-xpcshell-msix` is `debug msix` on an xpcshell test's.
  * The space, not a dash, where the harness was, so the label does not read as
  * a job name. A variant without the harness in it is returned unchanged.
+ *
+ * The harness is named in a job by its `JOB_TOKENS` word, which can be several
+ * dash-separated words: `debug-web-platform-tests-nofis` is `debug nofis`.
  */
 export function variantLabel(variant: string, harness: string): string {
     const parts = variant.split('-');
-    const at = parts.indexOf(harness);
+    const token = (isHarness(harness) ? JOB_TOKENS[harness] : harness).split('-');
+    const at = parts.findIndex((_, start) => token.every((word, i) => parts[start + i] === word));
     if (at === -1) {
         return variant;
     }
-    return [parts.slice(0, at).join('-'), parts.slice(at + 1).join('-')]
+    return [parts.slice(0, at).join('-'), parts.slice(at + token.length).join('-')]
         .filter((part) => part !== '')
         .join(' ') || variant;
 }
@@ -2031,10 +2045,10 @@ export function formatCount(value: number): string {
 export interface TestView {
     /** The full path, as given. */
     testPath: string;
-    /** The filename — the `<h1>`. */
+    /** The filename, with its variant for a web-platform-test: what its markers say. */
     testName: string;
     /** The harness the data was actually found under. */
-    harness: string;
+    harness: Harness;
     /** Bugzilla component, or `null`. */
     component: string | null;
     /** `https://searchfox.org/...`. */
@@ -2067,6 +2081,30 @@ export interface TestViewMetadata {
 }
 
 /**
+ * `a/foo.html?url=/b/bar.html` -> `foo.html?url=/b/bar.html`, not `bar.html`.
+ *
+ * A web-platform-test keeps its variant, as the profiler's markers do.
+ */
+export function testNameOf(testPath: string): string {
+    return splitTestPath(testPath).name;
+}
+
+/** The folders of a test, each with the path up to it, then the test's name. */
+export function testPathSegments(testPath: string): {
+    folders: { name: string; path: string }[];
+    name: string;
+} {
+    const { directory, name } = splitTestPath(testPath);
+    const folders: { name: string; path: string }[] = [];
+    let path = '';
+    for (const part of directory === '' ? [] : directory.split('/')) {
+        path = path === '' ? part : `${path}/${part}`;
+        folders.push({ name: part, path });
+    }
+    return { folders, name };
+}
+
+/**
  * Builds the whole view for a test that was found.
  *
  * The section order is fixed and is upstream's (`old/test.html:2452-2504`): header,
@@ -2081,12 +2119,13 @@ export function buildTestView(
         testId: number;
         testPath: string;
         component: string | null;
-        harness: string;
+        harness: Harness;
         stats: TestStats;
         metadata: TestViewMetadata;
     }
 ): TestView {
     const { testId, testPath, stats, metadata } = options;
+    const testName = testNameOf(testPath);
     // In the page's own walk order, not `coverageOf`'s sorted order: a tie in
     // the row sort is broken by this. See `coverageInPageOrder`.
     const configs = coverageInPageOrder(file, testId);
@@ -2098,16 +2137,16 @@ export function buildTestView(
 
     return {
         testPath,
-        testName: testPath.split('/').pop() ?? testPath,
+        testName,
         harness: options.harness,
         component: options.component,
-        searchfoxUrl: `https://searchfox.org/mozilla-central/source/${testPath}`,
+        searchfoxUrl: searchfoxUrl(testPath),
         dateRangeText:
             metadata.startDate && metadata.endDate
                 ? `${metadata.days} days (${metadata.startDate} to ${metadata.endDate})`
                 : '',
         jobTableDateInfo: jobTableDateInfo(metadata),
-        documentTitle: `${testPath.split('/').pop() ?? testPath} - Test Info`,
+        documentTitle: `${testName} - Test Info`,
         stats,
         summary: summaryStats(stats),
         rates,
@@ -2135,4 +2174,23 @@ function jobTableDateInfo(metadata: TestViewMetadata): string {
         return `${metadata.days} days, ${metadata.startDate} to ${metadata.endDate}`;
     }
     return metadata.date ?? '';
+}
+
+// --- runs -----------------------------------------------------------------
+
+/**
+ * Runs newest first, each dated only when its day is not that of the line
+ * above, so that a day's runs read as a group. Undated runs go last.
+ */
+export function datedRuns<T extends { date: string | null }>(
+    runs: readonly T[]
+): (T & { dateLabel: string })[] {
+    let last: string | null = null;
+    return [...runs]
+        .sort((a, b) => (b.date ?? '').localeCompare(a.date ?? ''))
+        .map((run) => {
+            const dateLabel = run.date === null || run.date === last ? '' : run.date;
+            last = run.date;
+            return { ...run, dateLabel };
+        });
 }

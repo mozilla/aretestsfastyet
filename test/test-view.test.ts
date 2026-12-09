@@ -35,8 +35,14 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { type BucketFile, decodeBucket } from '../lib/formats/buckets.ts';
+import {
+    type BucketFile,
+    bucketFileSuffix,
+    bucketIndexForPath,
+    decodeBucket,
+} from '../lib/formats/buckets.ts';
 import type { DecodedTimingFile } from '../lib/formats/decode.ts';
+import { decodeIssues } from '../lib/formats/issues.ts';
 import { detectHarness } from '../lib/model/harness.ts';
 import { coverageOf } from '../lib/query/coverage.ts';
 import { computeTestStats } from '../lib/query/test-stats.ts';
@@ -61,6 +67,7 @@ import {
     computePercentile,
     dailyRates,
     dateOfDay,
+    datedRuns,
     displayPlatformOf,
     displayVariantOf,
     emptyOutcomes,
@@ -76,8 +83,11 @@ import {
     runtimeTitleFor,
     splitCellKey,
     summaryStats,
+    testNameOf,
+    testPathSegments,
     variantLabel,
 } from '../site/test-view.ts';
+import { issuesFromBucket } from './wpt-fixture.ts';
 
 const FIXTURES = new URL('./fixtures/', import.meta.url);
 
@@ -1699,6 +1709,13 @@ test('a variant label drops the harness the page header already names', () => {
     assert.equal(variantLabel('opt-xpcshell', 'mochitest'), 'opt-xpcshell');
     assert.equal(variantLabel('opt-test-verify', 'mochitest'), 'opt-test-verify');
     assert.equal(variantLabel('xpcshell', 'xpcshell'), 'xpcshell');
+    // A wpt job says `web-platform-tests`, three words of its own.
+    assert.equal(variantLabel('debug-web-platform-tests-nofis', 'wpt'), 'debug nofis');
+    assert.equal(variantLabel('opt-web-platform-tests', 'wpt'), 'opt');
+    assert.equal(variantLabel('opt-web-platform-tests-backlog', 'wpt'), 'opt backlog');
+    assert.equal(variantLabel('asan-web-platform-tests-reftest', 'wpt'), 'asan reftest');
+    assert.equal(variantLabel('opt-web-platform', 'wpt'), 'opt-web-platform');
+    assert.equal(variantLabel('opt-wpt', 'wpt'), 'opt-wpt');
     // The runtime title and the filter notice use the same label.
     assert.equal(
         runtimeTitleFor(new Set(['opt-mochitest-plain|linux-64']), 'mochitest'),
@@ -2402,4 +2419,126 @@ test('the synthetic placeholders are the exact strings the old page used', () =>
         'Failure details not recorded (likely Android or platform logging issue)'
     );
     assert.equal(CRASH_NO_SIGNATURE, 'Crash signature not recorded');
+});
+
+// --- web-platform-tests ---------------------------------------------------
+
+const WPT = fixture('wpt-00.json');
+
+const COOP_TEST = 'testing/web-platform/tests/html/cross-origin-opener-policy/resource-popup.https.html';
+
+test('a wpt test keeps its variant in its name, and its folders stop before it', () => {
+    const directory = 'testing/web-platform/tests/html/cross-origin-opener-policy';
+    // `split('/').pop()` gives `bar.html`, `b` and `e` for the last three.
+    const variants = ['', '?dialog', '?url=/common/bar.html', '#/a/b', '?a=1&b=/c/#d/e'];
+    for (const variant of variants) {
+        const path = `${directory}/resource-popup.https.html${variant}`;
+        assert.equal(testNameOf(path), `resource-popup.https.html${variant}`);
+        const segments = testPathSegments(path);
+        assert.equal(segments.name, `resource-popup.https.html${variant}`);
+        assert.deepEqual(
+            segments.folders.map((folder) => folder.name),
+            ['testing', 'web-platform', 'tests', 'html', 'cross-origin-opener-policy'],
+            path
+        );
+        assert.equal(segments.folders[1]!.path, 'testing/web-platform');
+        assert.equal(segments.folders.at(-1)!.path, directory);
+    }
+
+    assert.equal(testNameOf('dom/base/test/test_foo.html'), 'test_foo.html');
+    assert.deepEqual(testPathSegments('dom/base/test/test_foo.html'), {
+        folders: [
+            { name: 'dom', path: 'dom' },
+            { name: 'base', path: 'dom/base' },
+            { name: 'test', path: 'dom/base/test' },
+        ],
+        name: 'test_foo.html',
+    });
+    assert.deepEqual(testPathSegments('test_foo.js'), { folders: [], name: 'test_foo.js' });
+});
+
+test('buildTestView names a wpt test with its variant, and links its source file', () => {
+    // One test renamed to carry a variant: the fixture has none.
+    const variant = '?url=/common/blank.html&x=1#frag';
+    const raw = structuredClone(WPT);
+    const nameId = raw.tables.testNames.indexOf('resource-popup.https.html');
+    assert.notEqual(nameId, -1);
+    raw.tables.testNames[nameId] = `resource-popup.https.html${variant}`;
+
+    const path = `${COOP_TEST}${variant}`;
+    const file = decodeBucket(raw);
+    const identity = file.findTest(path);
+    assert.notEqual(identity, null, 'the decoder joins directory and name back to the path');
+    const view = buildTestView(file, {
+        testId: identity!.testId,
+        testPath: path,
+        component: identity!.component,
+        harness: detectHarness(path),
+        stats: computeTestStats(file, identity!.testId),
+        metadata: { days: 2, startTime: raw.metadata.startTime },
+    });
+
+    assert.equal(view.harness, 'wpt');
+    assert.equal(view.testName, `resource-popup.https.html${variant}`);
+    assert.equal(view.documentTitle, `resource-popup.https.html${variant} - Test Info`);
+    // The file, without the variant: Searchfox has no page for a variant.
+    assert.equal(view.searchfoxUrl, `https://searchfox.org/mozilla-central/source/${COOP_TEST}`);
+    assert.equal(view.stats.runCount, 8);
+    assert.equal(view.stats.timeoutCount, 2);
+});
+
+test('every wpt fixture test is found under the wpt harness, in the bucket its path hashes to', () => {
+    const file = decoded(WPT);
+    assert.equal(file.testCount, 12);
+    for (let testId = 0; testId < file.testCount; testId++) {
+        const { fullPath } = file.testAt(testId);
+        // Most end in `.html`: by filename alone they would be mochitests.
+        assert.equal(detectHarness(fullPath), 'wpt', fullPath);
+        const suffix = bucketFileSuffix(bucketIndexForPath(fullPath));
+        assert.equal(`${detectHarness(fullPath)}-${suffix}.json`, 'wpt-00.json', fullPath);
+
+        const view = buildTestView(file, {
+            testId,
+            testPath: fullPath,
+            component: null,
+            harness: 'wpt',
+            stats: computeTestStats(file, testId),
+            metadata: { days: 2, startTime: WPT.metadata.startTime },
+        });
+        assert.equal(`${file.testAt(testId).directory}/${view.testName}`, fullPath);
+        assert.ok(view.jobTable.rows.length > 0, fullPath);
+    }
+});
+
+test('runs are newest first and dated once a day, and a run without a day goes last', () => {
+    const lines = datedRuns([
+        { date: '2026-11-21', id: 'a' },
+        { date: null, id: 'b' },
+        { date: '2026-11-22', id: 'c' },
+        { date: '2026-11-22', id: 'd' },
+        { date: '2026-11-21', id: 'e' },
+    ]);
+    assert.deepEqual(
+        lines.map((line) => [line.id, line.dateLabel]),
+        [
+            ['c', '2026-11-22'],
+            ['d', ''],
+            ['a', '2026-11-21'],
+            ['e', ''],
+            ['b', ''],
+        ]
+    );
+});
+
+test('the issues file made from the bucket counts the runs the bucket has', () => {
+    const issues = decodeIssues(issuesFromBucket(WPT));
+    const bucket = decoded(WPT);
+    for (let testId = 0; testId < bucket.testCount; testId++) {
+        const { fullPath } = bucket.testAt(testId);
+        assert.deepEqual(
+            computeTestStats(issues, issues.findTest(fullPath)!.testId),
+            { ...computeTestStats(bucket, testId), family: 'issues' },
+            fullPath
+        );
+    }
 });

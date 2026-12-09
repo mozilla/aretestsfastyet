@@ -125,6 +125,8 @@
  *     needs a *global* function, which is what tied the old page's rendering to
  *     module-scope globals, and removing them is what lets this file be a
  *     module at all.
+ *  6. **The harness badge says `XPCShell`, `Mochitest`, `WPT`**, the labels of
+ *     `HARNESS_LABELS` the other pages use, rather than the harness's id.
  *
  * Everything else — the section order, the two-level row sort, the badge
  * denominator excluding skips, the `run-if` exclusion, the search-form
@@ -137,8 +139,9 @@ import { bucketFileSuffix, bucketIndexForPath, decodeBucket } from '../lib/forma
 import type { BucketFile } from '../lib/formats/buckets.ts';
 import type { DecodedTimingFile } from '../lib/formats/decode.ts';
 import { parseTaskId } from '../lib/formats/tables.ts';
-import { resourceUsageProfileUrl } from '../lib/links.ts';
-import { detectHarness } from '../lib/model/harness.ts';
+import { resourceUsageProfileUrl, searchfoxUrl } from '../lib/links.ts';
+import { type Harness, HARNESSES, HARNESS_LABELS, detectHarness } from '../lib/model/harness.ts';
+import { withChunkSuffix } from '../lib/model/job-name.ts';
 import { classifyStatus } from '../lib/model/status.ts';
 import { displaySkipMessage } from '../lib/model/skips.ts';
 import {
@@ -177,6 +180,7 @@ import {
     cellKey,
     collectDurations,
     computeHistogramBins,
+    datedRuns,
     dateOfDay,
     displayPlatformOf,
     displayVariantOf,
@@ -185,6 +189,8 @@ import {
     formatCount,
     issueFilterNotice,
     runtimeTitleFor,
+    testNameOf,
+    testPathSegments,
     variantLabel,
 } from './test-view.ts';
 
@@ -197,8 +203,6 @@ import {
 declare global {
     /** `common-ui.js:22` — turns `[path:123]` in a failure message into a link. */
     function linkifyFailureMessage(message: string, testPath: string): string;
-    /** `common-ui.js:488` — sorts runs newest first and adds `dateHtml`. */
-    function prepareRunsForDisplay(runs: { date: string | null; dateHtml?: string }[]): void;
     /** `common-links.js:43` — the Treeherder URL for one job. */
     function getTreeherderJobUrl(
         instance: { taskId: string; retryId: string },
@@ -403,13 +407,12 @@ function currentSelection(s: PageState): Selection {
  */
 function renderHeader(
     testPath: string,
-    harness: string,
+    harness: Harness,
     component: string | Node | null
 ): HTMLElement {
-    const testName = testPath.split('/').pop() ?? testPath;
-    const heading = el('h1', { text: testName });
+    const heading = el('h1', { text: testNameOf(testPath) });
     heading.append(
-        el('span', { class: `harness-badge harness-${harness}`, text: harness })
+        el('span', { class: `harness-badge harness-${harness}`, text: HARNESS_LABELS[harness] })
     );
 
     const pathLine = el('div', { class: 'test-path-line' });
@@ -471,27 +474,24 @@ function renderHeader(
  * double-click selects one segment rather than the whole line.
  */
 function pathSegments(testPath: string): Node[] {
-    const parts = testPath.split('/');
-    const fileName = parts.pop() ?? testPath;
+    const { folders, name } = testPathSegments(testPath);
     const nodes: Node[] = [];
-    let prefix = '';
-    for (const part of parts) {
-        prefix = prefix === '' ? part : `${prefix}/${part}`;
+    for (const folder of folders) {
         const link = el('a', {
             class: 'path-segment',
-            text: part,
-            title: `Tests in ${prefix}`,
-            href: folderPageUrl(prefix),
+            text: folder.name,
+            title: `Tests in ${folder.path}`,
+            href: folderPageUrl(folder.path),
         });
         nodes.push(link, el('span', { class: 'path-sep', text: '/' }));
     }
     nodes.push(
         el('a', {
             class: 'path-file',
-            text: fileName,
+            text: name,
             title: 'Open in Searchfox',
             attrs: {
-                href: `https://searchfox.org/mozilla-central/source/${testPath}`,
+                href: searchfoxUrl(testPath),
                 target: '_blank',
             },
         })
@@ -536,23 +536,7 @@ function renderJobTable(s: PageState): HTMLElement | null {
         return null;
     }
 
-    // `Pass/Fail by Job ` with a trailing space when the date span follows:
-    // upstream writes `Pass/Fail by Job${dateInfo ? ' <span…' : ''}`
-    // (`old/test.html:2709`), so the space belongs to the heading's own text node
-    // rather than being a separator node of its own. Appending it separately
-    // splits one text node into two, which the parsed-DOM diff reports and a
-    // reader cannot see. Found that way.
-    const heading = el('h2', {
-        text: s.view.jobTableDateInfo === '' ? 'Pass/Fail by Job' : 'Pass/Fail by Job ',
-    });
-    if (s.view.jobTableDateInfo !== '') {
-        heading.append(
-            el('span', {
-                text: `(${s.view.jobTableDateInfo})`,
-                attrs: { style: 'font-size: 12px; color: #888; font-weight: normal;' },
-            })
-        );
-    }
+    const heading = headingWithDate('Pass/Fail by Job', s.view.jobTableDateInfo);
 
     const headRow = el('tr', { children: [el('th', { text: 'Job' })] });
     for (const header of jobTable.platformHeaders) {
@@ -579,6 +563,28 @@ function renderJobTable(s: PageState): HTMLElement | null {
         children: [el('thead', { children: [headRow] }), body],
     });
     return el('div', { class: 'section', children: [heading, table] });
+}
+
+/**
+ * A section's heading and its date phrase: `Pass/Fail by Job (21 days, …)`.
+ *
+ * With a trailing space when the date span follows: upstream writes
+ * `Pass/Fail by Job${dateInfo ? ' <span…' : ''}` (`old/test.html:2709`), so the
+ * space belongs to the heading's own text node rather than being a separator
+ * node of its own. Appending it separately splits one text node into two,
+ * which the parsed-DOM diff reports and a reader cannot see. Found that way.
+ */
+function headingWithDate(text: string, dateInfo: string): HTMLElement {
+    const heading = el('h2', { text: dateInfo === '' ? text : `${text} ` });
+    if (dateInfo !== '') {
+        heading.append(
+            el('span', {
+                text: `(${dateInfo})`,
+                attrs: { style: 'font-size: 12px; color: #888; font-weight: normal;' },
+            })
+        );
+    }
+    return heading;
 }
 
 /**
@@ -991,7 +997,6 @@ function toggleIssueRuns(
 interface RunInfo {
     jobName: string;
     date: string | null;
-    dateHtml?: string;
     taskLink: string;
     profileLink: string;
     crashLink: string | null;
@@ -1056,52 +1061,54 @@ function renderIssueRuns(s: PageState, issue: Issue, container: HTMLElement): vo
         container.append(el('span', { text: 'No matching runs found' }));
         return;
     }
+    container.append(
+        renderRunTable(
+            datedRuns(runs).map((run) => ({
+                dateLabel: run.dateLabel,
+                jobName: run.jobName,
+                taskLink: run.taskLink,
+                links: [
+                    { text: 'Profile', href: run.profileLink },
+                    ...(run.crashLink === null ? [] : [{ text: 'Crash', href: run.crashLink }]),
+                    ...(run.treeherderLink === null ? [] : [{ text: 'Job', href: run.treeherderLink }]),
+                ],
+            }))
+        )
+    );
+}
 
-    // `prepareRunsForDisplay` sorts newest first and computes the date cell's
-    // markup, showing a date only on the first row of each day.
-    prepareRunsForDisplay(runs);
+/** One line of a run table, with the links out of it. */
+interface RunRow {
+    dateLabel: string;
+    jobName: string;
+    /** The run's task page. */
+    taskLink: string;
+    links: { text: string; href: string }[];
+}
 
+/**
+ * The runs an issue opens to: newest first, dated on the first run of each
+ * day, the job linked to its task's page, then `View:` and the links out.
+ */
+function renderRunTable(rows: readonly RunRow[]): HTMLTableElement {
     const table = el('table');
-    for (const run of runs) {
-        const tr = el('tr');
-        // The date cell is `common-ui.js`'s markup, a `<td>` this row needs as
-        // its own child; parsing it through a template is what keeps it one.
-        const dateCell = document.createElement('template');
-        dateCell.innerHTML = run.dateHtml ?? '<td class="run-date"></td>';
-        tr.append(...dateCell.content.childNodes);
-
+    for (const row of rows) {
+        const tr = el('tr', { children: [el('td', { class: 'run-date', text: row.dateLabel })] });
         tr.append(
             el('td', {
                 class: 'run-job-name',
-                children: [
-                    el('a', {
-                        text: run.jobName,
-                        attrs: { href: run.taskLink, target: '_blank' },
-                    }),
-                ],
+                children: [el('a', { text: row.jobName, attrs: { href: row.taskLink, target: '_blank' } })],
             })
         );
-
-        const links: Node[] = [];
-        const push = (text: string, href: string): void => {
-            if (links.length > 0) {
-                links.push(document.createTextNode(' '));
-            }
-            links.push(el('a', { text, attrs: { href, target: '_blank' } }));
-        };
-        push('Profile', run.profileLink);
-        if (run.crashLink !== null) {
-            push('Crash', run.crashLink);
-        }
-        if (run.treeherderLink !== null) {
-            push('Job', run.treeherderLink);
-        }
         const viewCell = el('td', { class: 'view-links' });
-        viewCell.append(document.createTextNode('View: '), ...links);
+        for (const [index, link] of row.links.entries()) {
+            viewCell.append(index === 0 ? 'View: ' : ' ');
+            viewCell.append(el('a', { text: link.text, attrs: { href: link.href, target: '_blank' } }));
+        }
         tr.append(viewCell);
         table.append(tr);
     }
-    container.append(table);
+    return table;
 }
 
 /**
@@ -1145,6 +1152,23 @@ function issueMatchesEntryForRuns(
     }
 }
 
+/** The profiler link to a task's resource-usage profile, on the markers of this test. */
+function profileLinkOf(
+    testPath: string,
+    rawTaskId: string,
+    jobName: string,
+    date: string | null
+): string {
+    const { taskId, retryId } = parseTaskId(rawTaskId);
+    const profileUrl = resourceUsageProfileUrl(taskId, retryId, date);
+    const profileName = `${jobName} (${rawTaskId})`;
+    return (
+        `${getProfilerOrigin()}/from-url/${encodeURIComponent(profileUrl)}` +
+        `?profileName=${encodeURIComponent(profileName)}` +
+        `&markerSearch=${encodeURIComponent(testNameOf(testPath))}`
+    );
+}
+
 /**
  * The links for one run.
  *
@@ -1161,19 +1185,14 @@ function buildRunInfo(
     issueType: Issue['type'],
     minidump: string | null | undefined
 ): RunInfo {
-    const baseJobName = s.file.jobNameOfTaskIndex(taskIdIndex) ?? '';
-    const chunk = s.raw.taskInfo.chunks?.[taskIdIndex];
-    const jobName = chunk === null || chunk === undefined ? baseJobName : `${baseJobName}-${chunk}`;
+    const jobName = withChunkSuffix(
+        s.file.jobNameOfTaskIndex(taskIdIndex) ?? '',
+        s.raw.taskInfo.chunks?.[taskIdIndex] ?? null
+    );
     const { taskId, retryId } = parseTaskId(rawTaskId);
 
     const date = dateOfDay(s.raw.metadata.startTime, day);
-    const profileUrl = resourceUsageProfileUrl(taskId, retryId, date);
-    const profileName = `${jobName} (${rawTaskId})`;
-    const testName = s.testPath.split('/').pop() ?? s.testPath;
-    const profileLink =
-        `${getProfilerOrigin()}/from-url/${encodeURIComponent(profileUrl)}` +
-        `?profileName=${encodeURIComponent(profileName)}` +
-        `&markerSearch=${encodeURIComponent(testName)}`;
+    const profileLink = profileLinkOf(s.testPath, rawTaskId, jobName, date);
 
     let crashLink: string | null = null;
     if (issueType === 'CRASH' && minidump !== null && minidump !== undefined) {
@@ -2168,17 +2187,19 @@ function updateRuntimeForSelection(s: PageState): void {
 // --- the search form -----------------------------------------------------
 
 /**
- * The union of every test path in both harnesses' 21-day aggregates.
+ * The union of every test path in every harness's 21-day aggregate.
  *
- * `loadAllTestPaths` (`old/test.html:2814`). Both files, because the autocomplete
+ * `loadAllTestPaths` (`old/test.html:2814`). Every file, because the autocomplete
  * should find a test whichever harness runs it — and because `detectHarness`
  * cannot be trusted to have guessed right, which is the same reason the loader
  * has a fallback.
  */
 async function loadAllTestPaths(): Promise<string[]> {
     const files = await Promise.all(
-        ['xpcshell-issues.json', 'mochitest-issues.json'].map((name) =>
-            fetchData(name).then((r) => (r.ok ? (r.json() as Promise<TestPathsSource>) : null))
+        HARNESSES.map((harness) =>
+            fetchData(`${harness}-issues.json`).then((r) =>
+                r.ok ? (r.json() as Promise<TestPathsSource>) : null
+            )
         )
     );
     return collectTestPaths(files);
@@ -2485,8 +2506,7 @@ async function loadTestData(): Promise<void> {
     }
 
     const harness = detectHarness(testPath);
-    const testName = testPath.split('/').pop() ?? testPath;
-    document.title = `${testName} - Test Info`;
+    document.title = `${testNameOf(testPath)} - Test Info`;
 
     // The header, drawn from the URL before anything is fetched.
     const contentEl = requireElement('content');
@@ -2580,7 +2600,7 @@ function render(
     testId: number,
     testPath: string,
     component: string | null,
-    harness: string
+    harness: Harness
 ): void {
     const stats = computeTestStats(file, testId);
     const view = buildTestView(file, {
@@ -2800,10 +2820,16 @@ declare global {
         __testState?: () => PageState | null;
     }
 }
-window.__testState = () => state;
 
-void loadTestData().then(() => {
-    if (state !== null) {
-        window.__testView = state.view;
+/** Starts the page. `site/test-main.ts` calls it, so that a test can import this file. */
+export async function start(): Promise<void> {
+    // A second start in one process must not report the test of the first.
+    state = null;
+    window.__testState = () => state;
+    await loadTestData();
+    // Through the accessor: the compiler cannot see `loadTestData` assign `state`.
+    const view = window.__testState()?.view;
+    if (view !== undefined) {
+        window.__testView = view;
     }
-});
+}

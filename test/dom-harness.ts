@@ -111,6 +111,9 @@ const GLOBAL_NAMES = [
     // `?data-source=` onto it. The real implementation, so an assertion on a
     // row's `href` compares against that file's rules.
     'withDevParams',
+    // `site/test.ts` uses these two directly. Real, like the others.
+    'setFavicon',
+    'getProfilerOrigin',
 ] as const;
 
 /**
@@ -296,14 +299,24 @@ const TESTS_PAGE_HTML = `<!DOCTYPE html><html><body>
 </div>
 </body></html>`;
 
+/** `site/test.html`'s body: the page draws everything else into `#content`. */
+const TEST_PAGE_HTML = `<!DOCTYPE html><html><head><title>Test Info</title></head><body>
+<div class="container">
+  <div id="loading" class="loading" style="display: none;">Loading test data...</div>
+  <div id="error" class="error" style="display: none;"></div>
+  <div id="content" style="display: none;"></div>
+</div>
+</body></html>`;
+
 /** Which page's markup a harness should be built with. */
-export type PageKind = 'crashes' | 'issues' | 'intermittent' | 'tests';
+export type PageKind = 'crashes' | 'issues' | 'intermittent' | 'tests' | 'test';
 
 const MARKUP: Record<PageKind, string> = {
     crashes: PAGE_HTML,
     issues: ISSUES_PAGE_HTML,
     intermittent: INTERMITTENT_PAGE_HTML,
     tests: TESTS_PAGE_HTML,
+    test: TEST_PAGE_HTML,
 };
 
 /** Where each page's rendered list goes. */
@@ -312,6 +325,7 @@ const CONTENT_ID: Record<PageKind, string> = {
     issues: 'tree-table',
     intermittent: 'ranking-table',
     tests: 'worklist-table',
+    test: 'content',
 };
 
 /** One recorded `createRateChart` call. */
@@ -435,7 +449,9 @@ export function setupPage(
     // constructor the nodes were made with — the browser has one global and
     // node has none. Without this the handler throws `ReferenceError` on every
     // click and no expansion is reachable from a test.
-    for (const name of ['Element', 'Node', 'HTMLElement', 'Event'] as const) {
+    // `HTMLCanvasElement` is what `site/test.ts` checks before it draws an
+    // issue's chart, on the click that opens its runs.
+    for (const name of ['Element', 'Node', 'HTMLElement', 'HTMLCanvasElement', 'Event'] as const) {
         set(name, (dom.window as unknown as Record<string, unknown>)[name]);
     }
     for (const name of GLOBAL_NAMES) {
