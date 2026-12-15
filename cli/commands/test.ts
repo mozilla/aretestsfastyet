@@ -30,6 +30,7 @@ import { chunkOfTask } from '../../lib/formats/buckets.ts';
 import type { DecodedTimingFile, RunEntry } from '../../lib/formats/decode.ts';
 import { type TestIdentity, normalizeTaskId, parseTaskId } from '../../lib/formats/tables.ts';
 import { withChunkSuffix } from '../../lib/model/job-name.ts';
+import { splitTestPath } from '../../lib/model/wpt-path.ts';
 import { dateOfDay } from '../../lib/query/flakiness.ts';
 import { CANDIDATE_LIMIT, resolveTest } from '../../lib/query/test-lookup.ts';
 import {
@@ -2409,8 +2410,8 @@ function describeWindow(metadata: TestJson['metadata']): string {
 
 /** The directory a test lives in. */
 function dirOf(path: string): string {
-    const slash = path.lastIndexOf('/');
-    return slash === -1 ? '.' : path.slice(0, slash);
+    const { directory } = splitTestPath(path);
+    return directory === '' ? '.' : directory;
 }
 
 /** Collapses a multi-line message onto one line for a table cell. */

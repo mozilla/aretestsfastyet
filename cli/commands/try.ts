@@ -61,6 +61,7 @@ import {
     pickHeadlineRate,
 } from '../../lib/query/flakiness-rate.ts';
 import { stripChunkSuffix } from '../../lib/model/job-name.ts';
+import { splitTestPath } from '../../lib/model/wpt-path.ts';
 import { normalizeMessage } from '../../lib/model/failure-message.ts';
 import {
     type DroppedMarker,
@@ -1990,7 +1991,7 @@ function compactSection(
 
 /** The last segment of a path — what identifies a test to a reader. */
 function basename(path: string): string {
-    return path.slice(path.lastIndexOf('/') + 1);
+    return splitTestPath(path).name;
 }
 
 /** The configurations a failure was seen on, as one phrase. */

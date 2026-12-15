@@ -48,6 +48,7 @@ import { type CommandContext, captureStreams } from '../cli/context.ts';
 import { diskCache } from '../cli/cache.ts';
 import { COMMAND_NAMES, run } from '../cli/main.ts';
 import { statusLineData, testMarkerData } from './profile-markers.ts';
+import { withRenamedTests } from './wpt-fixture.ts';
 
 const FIXTURES = new URL('./fixtures/', import.meta.url);
 
@@ -2389,6 +2390,12 @@ test('truncatePath() drops leading directories, never the filename', async () =>
     const tiny = truncatePath(long, 12);
     assert.ok(tiny.length <= 12);
     assert.ok(tiny.endsWith('.html'), `the distinguishing tail survives: ${tiny}`);
+
+    // The `/` of a wpt variant does not make its tail a file name: the name
+    // and its variant are kept or cut as one.
+    const variant = 'testing/web-platform/tests/mediacapture-record/MediaRecorder-stop.html?mimeType=video/webm;codecs=vp8,opus';
+    assert.equal(truncatePath(variant, 70), '…/MediaRecorder-stop.html?mimeType=video/webm;codecs=vp8,opus');
+    assert.equal(truncatePath(variant, 40), '…tml?mimeType=video/webm;codecs=vp8,opus');
 });
 
 test('the try test column truncates paths from the left', async () => {
@@ -5440,6 +5447,26 @@ test('a wpt test is read from the wpt bucket, variant and all', async () => {
     const totals = result['totals'] as Record<string, number>;
     assert.ok(totals['passCount']! > 0);
     assert.equal(totals['failCount'], 0);
+});
+
+test('a wpt variant that holds a slash is named whole, apart from its directory', async () => {
+    const renamed = 'testing/web-platform/tests/mediacapture-record/MediaRecorder-stop.html?mimeType=video/webm;codecs=vp8,opus';
+    const base = fixtureSourceWithWpt();
+    const source: DataSource & { requested: string[] } = {
+        name: base.name,
+        requested: base.requested,
+        // Whichever bucket the new name hashes into, it is the fixture renamed.
+        async fetch(name) {
+            const bucket = /^wpt-[0-9a-f]{2}\.json$/.test(name.filename);
+            const bytes = await base.fetch(bucket ? { ...name, filename: 'wpt-00.json' } : name);
+            const file = JSON.parse(new TextDecoder().decode(bytes));
+            const renames = new Map([[WPT_VARIANT_TEST, renamed]]);
+            return new TextEncoder().encode(JSON.stringify(withRenamedTests(file, renames)));
+        },
+    };
+    const { code, stdout } = await invoke(['test', renamed], { source });
+    assert.equal(code, ExitCode.Success);
+    assert.equal(stdout.split('\n')[0], 'MediaRecorder-stop.html?mimeType=video/webm;codecs=vp8,opus — testing/web-platform/tests/mediacapture-record');
 });
 
 test('a fragment of a wpt path resolves through the wpt test list', async () => {

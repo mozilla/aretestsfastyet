@@ -545,6 +545,11 @@ function stripWptVariant(path) {
   const variantStart = path.search(/[?#]/);
   return variantStart === -1 ? path : path.slice(0, variantStart);
 }
+function splitTestPath(path) {
+  const end = isWptPath(path) ? stripWptVariant(path).length : path.length;
+  const slash = path.lastIndexOf("/", end);
+  return slash === -1 ? { directory: "", name: path } : { directory: path.slice(0, slash), name: path.slice(slash + 1) };
+}
 function isWptTestPath(path) {
   if (!isWptPath(path)) {
     return false;
@@ -1447,7 +1452,8 @@ function truncatePath(value, maxWidth) {
   if (maxWidth <= 0 || value.length <= maxWidth) {
     return value;
   }
-  const segments = value.split("/");
+  const { directory, name } = splitTestPath(value);
+  const segments = directory === "" ? [name] : [...directory.split("/"), name];
   let kept = "";
   for (let i = segments.length - 1; i >= 0; i--) {
     const candidate = segments.slice(i).join("/");
@@ -10814,8 +10820,8 @@ function describeWindow2(metadata) {
   return `${metadata.dayCount} days (${dateWithWeekday(metadata.startDate)} \u2026 ${dateWithWeekday(metadata.endDate)})`;
 }
 function dirOf(path) {
-  const slash = path.lastIndexOf("/");
-  return slash === -1 ? "." : path.slice(0, slash);
+  const { directory } = splitTestPath(path);
+  return directory === "" ? "." : directory;
 }
 function oneLine3(value) {
   return value.replace(/\s*\r?\n\s*/g, " \u23CE ").trim();
@@ -13099,7 +13105,7 @@ function compactSection(title, failures, description, limit) {
   return lines;
 }
 function basename(path) {
-  return path.slice(path.lastIndexOf("/") + 1);
+  return splitTestPath(path).name;
 }
 function configsPhrase(failure) {
   const names = failure.jobNames;
@@ -13395,7 +13401,7 @@ var REJECTED_GLOBALS = Object.fromEntries(
 var PLANNED_COMMANDS = {};
 function version() {
   if (true) {
-    return "2026.12.09 08:16 UTC";
+    return "2026.12.15 19:18 UTC";
   }
   try {
     const root = dirname(dirname(fileURLToPath(import.meta.url)));

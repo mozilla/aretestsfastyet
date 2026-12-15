@@ -64,6 +64,7 @@
  */
 
 import { extractPlatform } from '../lib/model/job-name.ts';
+import { splitTestPath } from '../lib/model/wpt-path.ts';
 import {
     FAILURE_STATUSES,
     type RunOutcomes,
@@ -892,9 +893,10 @@ export function coversAll(values: readonly string[], global: ReadonlySet<string>
  * phone, where the full path would take two or three lines.
  */
 export function abbreviatePath(path: string): { dirs: string; file: string } {
-    const parts = path.split('/');
-    const file = parts.pop()!;
-    return { dirs: parts.map((dir) => `${dir.slice(0, 1)}/`).join(''), file };
+    // Not at the last `/`: a wpt variant can hold one.
+    const { directory, name } = splitTestPath(path);
+    const parts = directory === '' ? [] : directory.split('/');
+    return { dirs: parts.map((dir) => `${dir.slice(0, 1)}/`).join(''), file: name };
 }
 
 // --- the run-count tooltip ------------------------------------------------

@@ -2093,6 +2093,11 @@ test('abbreviatePath cuts each directory to a letter and keeps the file name', (
         file: 'languagePackUpdates.js',
     });
     assert.deepEqual(abbreviatePath('test_top.js'), { dirs: '', file: 'test_top.js' });
+    // A wpt variant is part of the file name, with the `/` it can hold.
+    assert.deepEqual(abbreviatePath('testing/web-platform/tests/mediacapture-record/MediaRecorder-stop.html?mimeType=video/webm;codecs=vp8,opus'), {
+        dirs: 't/w/t/m/',
+        file: 'MediaRecorder-stop.html?mimeType=video/webm;codecs=vp8,opus',
+    });
 });
 
 test('initials drop the e-mail address', () => {

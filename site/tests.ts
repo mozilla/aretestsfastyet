@@ -101,6 +101,7 @@ import {
     readUrlState,
     scopeLine,
     testContribution,
+    testNameParts,
     timeline,
     WINDOW_DAYS,
     backfillPushdates,
@@ -1310,7 +1311,7 @@ function sortHeader(): HTMLElement {
  *
  * The path here is the linked one: each ancestor segment navigates to that
  * folder's burndown. Together with the subfolder segments on the test rows
- * below (`displayName`), that is a complete two-way walk of the tree from
+ * below (`testNameParts`), that is a complete two-way walk of the tree from
  * inside the table — up through this row, down through a test's own path — and
  * it is why the heading no longer carries links of its own.
  */
@@ -1394,9 +1395,7 @@ function testRow(test: WorklistRow, showHarness: boolean): HTMLElement {
  * destinations are distinguishable by where you click.
  */
 function testNameNodes(fullPath: string, component: string | null): Node[] {
-    const relative = displayName(fullPath);
-    const parts = relative.split('/');
-    const fileName = parts.pop() ?? relative;
+    const { folders: parts, name: fileName } = testNameParts(fullPath, folder);
     const nodes: Node[] = [];
     let prefix = folder;
     for (const part of parts) {
@@ -1421,15 +1420,6 @@ function testNameNodes(fullPath: string, component: string | null): Node[] {
             : `Test details for ${fullPath}\nComponent: ${component}`;
     nodes.push(...testRowLink(fullPath, { text: fileName, title }));
     return nodes;
-}
-
-/** The path relative to the folder being shown. */
-function displayName(fullPath: string): string {
-    if (folder === '') {
-        return fullPath;
-    }
-    const prefix = `${folder}/`;
-    return fullPath.startsWith(prefix) ? fullPath.slice(prefix.length) : fullPath;
 }
 
 // --- expansion -----------------------------------------------------------

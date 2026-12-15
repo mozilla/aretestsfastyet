@@ -46,6 +46,7 @@ import { computeTestStats } from '../lib/query/test-stats.ts';
 import { type Harness, HARNESSES, HARNESS_LABELS } from '../lib/model/harness.ts';
 import { classifyStatus } from '../lib/model/status.ts';
 import { skipReason } from '../lib/model/skips.ts';
+import { splitTestPath } from '../lib/model/wpt-path.ts';
 
 // --- the day range -------------------------------------------------------
 
@@ -932,6 +933,24 @@ export function folderPageUrl(
     return options.date === undefined || options.date === ''
         ? url
         : `${url}#date=${encodeURIComponent(options.date)}`;
+}
+
+/**
+ * A test's folders below the folder being shown, then its name. A wpt variant
+ * stays in the name, with the `/` it can hold.
+ */
+export function testNameParts(
+    fullPath: string,
+    folder: string
+): { folders: string[]; name: string } {
+    const { directory, name } = splitTestPath(fullPath);
+    let below = directory;
+    if (folder !== '' && directory === folder) {
+        below = '';
+    } else if (folder !== '' && directory.startsWith(`${folder}/`)) {
+        below = directory.slice(folder.length + 1);
+    }
+    return { folders: below === '' ? [] : below.split('/'), name };
 }
 
 /** Each ancestor of a folder, root first, for the breadcrumb. */
