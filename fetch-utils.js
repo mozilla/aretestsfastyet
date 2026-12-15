@@ -22,8 +22,10 @@ const _profilerParam = _urlParams.get('profiler') || '';
 //   'local'   - local ./data/ files
 // Override with ?data-source=try|central|local (handy while developing). When
 // the parameter is absent we fall back to the default for the deployment:
-// local files when not served over https, try on the staging site, otherwise
-// mozilla-central.
+// local files when not served over https, try on a GitHub Pages site (the
+// staging instance, or a fork's), otherwise mozilla-central. The live site is
+// mozilla's own Pages site behind tests.firefox.dev, so that host reads
+// mozilla-central too.
 function getDataSource() {
     if (_dataSourceParam) {
         return _dataSourceParam;
@@ -31,7 +33,8 @@ function getDataSource() {
     if (window.location.protocol !== 'https:') {
         return 'local';
     }
-    return window.location.hostname === 'fqueze.github.io' ? 'try' : 'central';
+    const host = window.location.hostname;
+    return host.endsWith('.github.io') && host !== 'mozilla.github.io' ? 'try' : 'central';
 }
 
 // Propagate the active dev-override parameters (?data-source=, ?profiler=) onto
