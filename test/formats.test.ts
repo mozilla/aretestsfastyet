@@ -59,6 +59,8 @@ const xpcshellDaily = await fixture<DailyFile>('xpcshell-2026-08-03.json');
 const xpcshellStats = await fixture<StatsFile>('xpcshell-stats.json');
 const mochitestStats = await fixture<StatsFile>('mochitest-stats.json');
 const xpcshellResources = await fixture<ResourcesFile>('xpcshell-2026-08-03-resources.json');
+const wptBucket = await fixture<BucketFile>('wpt-00.json');
+const wptStats = await fixture<StatsFile>('wpt-stats.json');
 
 /** Totals runs per status over every test in a decoded file. */
 function totalsByStatus(file: DecodedTimingFile): Record<string, number> {
@@ -779,4 +781,33 @@ test('stats reaches beyond the 21-day window', () => {
     // This is what makes `fx-tests summary` cheap: it is the only file with
     // real history, so a long-run trend needs no other fetch.
     assert.ok(xpcshellStats.dates.length > 21 || mochitestStats.dates.length > 21);
+});
+
+// --- web-platform-tests ---------------------------------------------------
+
+test('a wpt bucket decodes like the others, variants and all', () => {
+    const file = decodeBucket(wptBucket);
+    assert.ok(file.testCount > 0);
+    const paths = Array.from({ length: file.testCount }, (_, testId) => file.testAt(testId).fullPath);
+    for (const testPath of paths) {
+        assert.ok(testPath.startsWith('testing/web-platform/'), testPath);
+        assert.equal(bucketIndexForPath(testPath), wptBucket.metadata.bucketIndex, testPath);
+    }
+    assert.ok(paths.some((testPath) => testPath.includes('?')), 'a path keeps the variant of its test');
+    // None of the xpcshell-only suffixes.
+    assert.deepEqual(
+        wptBucket.tables.statuses.filter((status) => /-(PARALLEL|SEQUENTIAL)$/.test(status)),
+        []
+    );
+});
+
+test('wpt stats carry flavors, keyed by test type', () => {
+    // Like mochitest's: the jobs are split by type.
+    const flavors = flavorNames(wptStats);
+    assert.ok(flavors.includes('testharness'));
+    assert.ok(flavors.includes('reftest'));
+    assert.ok(flavors.includes('wdspec'));
+    for (const flavor of flavors) {
+        assert.equal(wptStats.flavors![flavor]!.totalTestRuns.length, wptStats.dates.length);
+    }
 });

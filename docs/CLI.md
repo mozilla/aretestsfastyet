@@ -81,7 +81,7 @@ Installed as a `bin` entry in `package.json`; run without installing via
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `--harness <xpcshell\|mochitest>` | inferred from the test path, else `xpcshell` — but `mochitest` for `errors`, and **both** for a directory path on `failures` and `flaky` (see below) | Which harness's data files to read. |
+| `--harness <xpcshell\|mochitest\|wpt>` | inferred from the test path, else `xpcshell` — but `mochitest` for `errors`, and **both** for a directory path on `failures` and `flaky` (see below) | Which harness's data files to read. |
 | `--json` | off | Emit JSON instead of text. Stable shape, documented per command. |
 | `--markdown` | off | Emit Markdown (tables, fenced blocks). For pasting into a bug or PR. |
 | `--limit <n>` | varies per command | Max rows. `0` means no limit. |
@@ -125,10 +125,20 @@ on the requested config and keeps runs on every other one.
 ### Harness detection is by filename
 
 `--harness` is inferred with `detectHarness()` (`lib/model/harness.ts`), shared
-with the dashboards. Its rules: `.html`, `.xhtml` and `browser_*.js` are mochitest,
+with the dashboards. Its rules: `.html`, `.xhtml`, `.xml` and `browser_*.js` are mochitest,
 everything else is xpcshell. Measured over every bucket file on 2026-11-15, that is
 right for every test in the aggregates, so a test file is looked up in one
 harness's data only.
+
+web-platform-tests are decided before the filename, by where they are: a path
+under `testing/web-platform/` is `wpt`, test or directory, since that tree holds
+every wpt test and most of them end in `.html`. A wpt test is named by a
+repository path that keeps its variant —
+`testing/web-platform/tests/close-watcher/basic.html?dialog` — so quote it in a
+shell. The wpt files are published by the same generator once its nightly task
+exists; until then every `wpt-*.json` is a 404, and a command that reads every
+harness (`summary`, `dates`, the test list `test` searches) leaves wpt out
+rather than failing.
 
 A **directory** has no filename at all, so the xpcshell fallthrough sent
 `failures --path <dir>` and `flaky <dir>` to xpcshell with the same misleading
@@ -140,6 +150,8 @@ and `--json` wraps them as `{ "harnesses": [...] }`), and the not-found message
 appears only when neither has any, and it names both files it searched. The rule
 is `harnessesForPathFilter()` (`lib/model/harness.ts`), shared by both commands.
 An explicit `--harness`, and a query with no path at all, are never widened.
+A directory of the wpt tree is not widened either: it is in the wpt files and in
+no other. One above it (`testing/`) reads all three.
 
 Two limits worth stating, because both are deliberate. **`failures` and `flaky`
 only**: `issues`, `crashes` and `skips` take the same `--path` and still read
@@ -750,12 +762,14 @@ profiles by default and 1,584 with the flag — every completed test job, at ten
 of megabytes each. Raise `--concurrency` for it; the header line states which
 set was read either way, so a report cannot be mistaken for the other one.
 
-**What counts as a test job.** A job whose *name* holds `mochitest` or
-`xpcshell`, plus the `test-verify` and `test-verify-gpu` suites, which run those
-same two harnesses through `desktop_unittest.py` under a name that says the
-suite instead (`taskcluster/kinds/test/misc.yml`). Everything else is a non-test
-job here — reftest, wpt and `test-verify-wpt` included — because its profile
-carries no `Test` markers to read, however much of a test it is elsewhere.
+**What counts as a test job.** A job whose *name* holds `mochitest`,
+`xpcshell` or `web-platform-tests` (wpt reftest jobs included), plus the
+`test-verify` and `test-verify-gpu` suites, which run mochitest and xpcshell
+through `desktop_unittest.py` under a name that says the suite instead
+(`taskcluster/kinds/test/misc.yml`). Everything else is a non-test job here,
+however much of a test it is elsewhere: a reftest job because its profile
+carries no `Test` markers to read, and `test-verify-wpt` because it repeats each
+test in ways the status rule has not been checked against.
 `lib/model/try-jobs.ts` owns the rule and both `fx-tests try` and `try.html`
 call it, so the two cannot disagree.
 
@@ -833,12 +847,15 @@ on: a test that already fails on central 8% of the time, but with a *different*
 message than the one in your push, is not pre-existing in any useful sense.
 Sections report same-message rates alongside overall rates.
 
-A push failure's message comes from the `TestStatus` markers logged inside the
-test's execution, not from the `Test` marker, which carries no `message` field
-at all for a plain assertion failure (`old/try.html:936`). Reading only the latter
-leaves most `FAIL`s message-less, and a failure with no message cannot be
-compared against central at all — the output says so rather than printing a
-`0.0%` that reads as "a different failure".
+A `FAIL`'s or a `TIMEOUT`'s message comes from the `TestStatus` markers logged
+for the test's execution, during it or after it: the message of the first
+result that failed, or its name when it has none. The `Test` marker's own
+message is read only when there is neither, since that marker carries no
+`message` field at all for a plain assertion failure (`old/try.html:936`).
+Reading only the latter leaves most `FAIL`s message-less, and a failure with no
+message cannot be compared against central at all — the output says so rather
+than printing a `0.0%` that reads as "a different failure". A `CRASH` keeps the
+`Test` marker's message, else the signature of the crash it claims.
 
 **Jobs killed for running too long are reported as such.** A job that exceeds
 its `maxRunTime` is killed before the profiler writes its profile, so what its

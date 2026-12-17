@@ -33,12 +33,15 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { runInNewContext } from 'node:vm';
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { JSDOM } from 'jsdom';
 
+import { extractTestTimings } from '../site/try-profile-worker.ts';
 import { findSiblingAssets } from '../tools/page-assets.ts';
+import { sampleProfile } from './task-fixture.ts';
 
 const ROOT = fileURLToPath(new URL('../', import.meta.url));
 
@@ -258,6 +261,56 @@ test('the built page still requests the file by the name that was copied', () =>
     // hard-coded copy, and either way the 404 comes back.
     const built = readFileSync(join(builtPages(), PAGE), 'utf8');
     assert.ok(built.includes(`fetch("./${BACKFILL}")`), `the built ${PAGE} does not fetch ${BACKFILL}`);
+});
+
+// =========================================================================
+// The workers
+// =========================================================================
+
+/**
+ * The profile worker of the built `try.html`, run as a worker runs.
+ *
+ * The other tests import `site/try-profile-worker.ts` and never see its bundle.
+ * A bundle that cannot run on its own answers nothing, and the page then waits
+ * on its profiles with no error anywhere.
+ */
+test('the profile worker in the built try.html reads a profile posted to it', () => {
+    const html = readFileSync(join(builtPages(), 'try.html'), 'utf8');
+    const prelude = /globalThis\.__workers = (\{\n[\s\S]*?\n\});\n/.exec(html);
+    assert.ok(prelude !== null, 'the built try.html carries no worker source');
+    const workers = new Function(`return ${prelude[1]!};`)() as Record<string, string>;
+    const source = workers['try-profile-worker.ts'];
+    assert.ok(source !== undefined, `try.html carries ${Object.keys(workers).join(', ')}`);
+    // The name the page asks for is the name the build wrote.
+    assert.ok(html.includes('__workers?.["try-profile-worker.ts"]'));
+
+    // The scope of a classic worker: `self`, and nothing of the page or of Node.
+    const posted: unknown[] = [];
+    const self: {
+        onmessage?: (event: { data: unknown }) => void;
+        postMessage(message: unknown): void;
+    } = { postMessage: (message) => posted.push(message) };
+    runInNewContext(source, { self, TextDecoder });
+    assert.ok(self.onmessage !== undefined, 'the bundle listens for messages');
+
+    const job = { jobName: 'test-linux2404-64/opt-mochitest-browser-chrome-1', taskId: 'T', retryId: 1 };
+    const answerTo = (id: number, text: string): unknown => {
+        posted.length = 0;
+        self.onmessage!({ data: { id, buffer: new TextEncoder().encode(text).buffer, ...job } });
+        assert.equal(posted.length, 1, 'one answer per profile');
+        // Cloned, as `postMessage` hands it to the page.
+        return structuredClone(posted[0]);
+    };
+
+    const profile = sampleProfile();
+    const rows = extractTestTimings(profile).map((timing) => ({ ...timing, ...job }));
+    assert.ok(rows.length > 0, 'the fixture profile has test runs');
+    assert.deepEqual(answerTo(3, JSON.stringify(profile)), { id: 3, timings: rows });
+
+    // A profile that is not one JSON document counts as read, with nothing in it.
+    const unread = answerTo(4, '{"type":"meta"}\n{"type":"thread"}\n') as { error?: unknown };
+    assert.equal(typeof unread.error, 'string');
+    assert.deepEqual(unread, { id: 4, timings: [], error: unread.error });
 });
 
 // =========================================================================

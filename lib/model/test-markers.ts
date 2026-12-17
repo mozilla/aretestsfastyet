@@ -16,8 +16,14 @@
 
 import { uploadedProfileName } from '../links.ts';
 import { normalizeMessage } from './failure-message.ts';
-import { type MarkerMessage, type PartitionedMessages, partitionMarkerMessages } from './marker-messages.ts';
-import { type TestPathDropReason, describeTestPathDrop, normalizeTestPath } from './test-path.ts';
+import { partitionMarkerMessages } from './marker-messages.ts';
+import { indexRuns, markerTestId, runOutcome, statusLineText } from './run-status.ts';
+import {
+    type TestPathDropReason,
+    describeTestPathDrop,
+    markerTestPath,
+    normalizeTestPath,
+} from './test-path.ts';
 
 /**
  * The job run a profile belongs to, as the parser needs it.
@@ -40,11 +46,11 @@ export interface TestTiming {
     path: string;
     status: string;
     /**
-     * The message the row shows: the first of `messages`, or the `Test` marker's
-     * own when there were no `TestStatus` markers and `messages` is empty.
+     * What the run says of itself: for a failure what failed first, otherwise the
+     * `Test` marker's own message. `lib/model/run-status.ts` decides.
      */
     message: string | null;
-    /** Every message logged, in log order, profile notices partitioned out. */
+    /** What each of `details` says, once each, profile notices partitioned out. */
     messages: string[];
     profileFilenames: string[];
     jobName: string;
@@ -66,18 +72,20 @@ export interface TestTiming {
     /** The minidump a crash uploaded, when a `Crash` marker named one. */
     minidump: string | null;
     /**
-     * Every failure line logged inside this execution, in log order, each with
-     * the marker's stack when it has one — **not** deduplicated, unlike
-     * `messages`: two leak reports with one message and two different stacks
-     * are two leaks. The profile-upload notices are left out, as in `messages`.
+     * The status lines of this execution, failures first and otherwise in log
+     * order, each with the marker's stack when it has one — **not**
+     * deduplicated, unlike `messages`: two leak reports with one message and
+     * two different stacks are two leaks. The profile-upload notices are left
+     * out, as in `messages`.
      */
     details: MessageDetail[];
 }
 
-/** One `TestStatus` failure line, as `task.html` and `try.html` list them. */
+/** One `TestStatus` line, as `task.html` and `try.html` list them. */
 export interface MessageDetail {
+    /** The line's message, or the subtest it is the result of. */
     message: string;
-    /** `FAIL` or `ERROR`. */
+    /** The marker's name: `FAIL`, `ERROR`, `UNEXPECTED-PASS`… */
     status: string;
     /** The marker's stack, one frame per line, or `null`. */
     stack: string | null;
@@ -136,7 +144,7 @@ export function isStreamedProfile(bytes: Uint8Array): boolean {
 }
 
 /** The marker table shape a Gecko profile's first thread has. */
-interface ProfileThread {
+export interface ProfileThread {
     stringArray?: string[];
     stackTable?: { frame?: number[]; prefix?: (number | null)[] };
     frameTable?: { func?: number[]; line?: (number | null)[] };
@@ -151,11 +159,14 @@ interface ProfileThread {
             status?: string;
             message?: string;
             color?: string;
-            /**
-             * The manifest's annotated expectation, when the harness recorded
-             * one. Drives `UNEXPECTED-PASS`; see `parseTestMarkers`.
-             */
+            /** The status that was expected, present only when it is not `status`. */
             expected?: string;
+            /** On a `TestStatus` marker that is the result of a subtest, not a log line. */
+            subtest?: string;
+            /** How many results logged during a `Test` marker's run were unexpected. */
+            unexpected_subtests?: number;
+            /** The statuses the test is known to have, when `status` is one of them. */
+            known_intermittent?: string;
             text?: string;
             signature?: string;
             minidump?: string;
@@ -170,12 +181,11 @@ interface ProfileThread {
 /**
  * A marker's stack as text, innermost frame first: `name @ file:line`.
  *
- * The same rendering as `resolveStack` in `site/try.ts`'s worker, which is the
- * shape `try.html`'s stack colouring parses. Leak reports carry their
- * `— description @  0xaddr` inside the function name, so they come out as
- * that colouring expects too.
+ * The shape `try.html`'s stack colouring parses; its profile worker calls this
+ * too. Leak reports carry their `— description @  0xaddr` inside the function
+ * name, so they come out as that colouring expects too.
  */
-function resolveStack(stackIndex: number | null | undefined, thread: ProfileThread): string | null {
+export function resolveStack(stackIndex: number | null | undefined, thread: ProfileThread): string | null {
     const stackTable = thread.stackTable;
     const frameTable = thread.frameTable;
     const funcTable = thread.funcTable;
@@ -211,28 +221,6 @@ function resolveStack(stackIndex: number | null | undefined, thread: ProfileThre
 }
 
 /**
- * A `TestStatus` marker: one logged failure line, with the message on it.
- *
- * These are where a mochitest failure's message actually lives. The `Test`
- * marker that says `status: 'FAIL'` carries no `message` field at all for a
- * plain assertion failure — measured on task `GwXgN5-rTOOtVkoQvJlDBQ` of try
- * push 7d16bff8, whose two `Test` markers for `browser_sync.js` are
- * `{test, status: 'FAIL', color: 'orange'}` and nothing more, while the
- * twenty-one `TestStatus` markers inside their time ranges carry
- * `"handleEvent() was unable to perform a11y checks on hidden node: …"` and
- * the rest.
- */
-interface TestStatusMarker {
-    /** The raw `data.test`, still carrying any `manifest.toml:` prefix. */
-    test: string;
-    time: number;
-    message: string;
-    /** `FAIL` or `ERROR`, the marker's name in the string table. */
-    statusName: string;
-    stack: string | null;
-}
-
-/**
  * A marker whose id yielded no test path, and why.
  *
  * `kind` matters: a `Test` marker with a non-path id is usually an xpcshell
@@ -265,7 +253,7 @@ interface CrashMarker {
     signature: string | null;
     minidump: string | null;
     reason: string | null;
-    /** Set once a `CRASH`-status test marker has claimed it. */
+    /** Set once a run that ended `CRASH`, expected or not, has claimed it. */
     consumed: boolean;
 }
 
@@ -280,11 +268,13 @@ interface CrashMarker {
  *   `retry` was the harness's within-job rerun. That is where the
  *   `-PARALLEL`/`-SEQUENTIAL` suffix on a try push comes from — the aggregates
  *   get it from the generator, a push has to derive it.
- * - **`FAIL` with `color === 'green'` is an expected failure**, not a failure.
- *   Missing this reports every `fail-if` annotated test as broken.
+ * - **The status and the message of a run are `runOutcome`'s**
+ *   (`lib/model/run-status.ts`), which also leaves out a `SKIP` that gives no
+ *   reason. The run's status lines, where a mochitest failure's messages are,
+ *   come from there too.
  * - **The test path may be `manifest.toml:path/to/test.js`**, and only the part
- *   after the colon is the path the aggregates use. `normalizeTestPath` in
- *   `lib/model/test-path.ts` owns that rule; the `site/try.ts` worker copies it.
+ *   after the colon is the path the aggregates use. `lib/model/test-path.ts`
+ *   owns that rule, for the worker of `try.html` too.
  * - **`Crash` markers that no test marker claims become synthetic `CRASH`
  *   entries** (`old/try.html:1042`). This is not an edge case. Measured on the
  *   five failed Linux mochitest jobs of try push 717fc67feaa071: four of them
@@ -317,24 +307,6 @@ export function parseTestMarkers(
     const startTime = markers.startTime ?? [];
     const endTime = markers.endTime ?? [];
 
-    const rangesOf = (text: string): { start: number; end: number }[] => {
-        const ranges: { start: number; end: number }[] = [];
-        for (let i = 0; i < length; i++) {
-            const data = markers.data![i];
-            if (data?.type === 'Text' && data.text === text) {
-                ranges.push({ start: startTime[i] ?? 0, end: endTime[i] ?? 0 });
-            }
-        }
-        return ranges;
-    };
-    const parallelRanges = rangesOf('parallel');
-    const retryRanges = rangesOf('retry');
-    const overlaps = (
-        start: number,
-        end: number,
-        ranges: readonly { start: number; end: number }[]
-    ): boolean => ranges.some((range) => start < range.end && end > range.start);
-
     // Crash markers are collected first so a CRASH-status test marker can
     // claim the one inside its time range, leaving the unclaimed ones to
     // become synthetic entries below.
@@ -354,47 +326,7 @@ export function parseTestMarkers(
         });
     }
 
-    // The failure messages, which live on separate `TestStatus` markers rather
-    // than on the `Test` marker. Named `FAIL` or `ERROR` in the string table
-    // — the marker *name*, not `data.status`, is what distinguishes them.
-    // `old/try.html:936`.
-    const failStringId = stringArray.indexOf('FAIL');
-    const errorStringId = stringArray.indexOf('ERROR');
-    const testStatusMarkers: TestStatusMarker[] = [];
-    for (let i = 0; i < length; i++) {
-        const nameId = markers.name[i];
-        if (nameId !== failStringId && nameId !== errorStringId) {
-            continue;
-        }
-        const data = markers.data[i];
-        if (data?.type !== 'TestStatus' || data.test === undefined) {
-            continue;
-        }
-        const message = normalizeMessage(data.message ?? null);
-        if (message === null) {
-            continue;
-        }
-        testStatusMarkers.push({
-            test: data.test,
-            time: startTime[i] ?? 0,
-            message,
-            statusName: stringArray[nameId] ?? 'FAIL',
-            stack: resolveStack(markers.stack?.[i], thread!),
-        });
-    }
-    // Sorted by time, so the collect below yields harness log order.
-    testStatusMarkers.sort((a, b) => a.time - b.time);
-
-    const markersInRange = (test: string, start: number, end: number): TestStatusMarker[] =>
-        testStatusMarkers.filter(
-            (marker) => marker.test === test && marker.time >= start && marker.time <= end
-        );
-    const messagesInRange = (test: string, start: number, end: number): MarkerMessage[] =>
-        markersInRange(test, start, end).map((marker) => ({
-            message: marker.message,
-            status: marker.statusName,
-        }));
-
+    const runs = indexRuns(thread!);
     const testStringId = stringArray.indexOf('test');
     const timings: TestTiming[] = [];
 
@@ -409,8 +341,8 @@ export function parseTestMarkers(
         // The full ID keeps the `manifest.toml:` prefix, which is how the
         // `TestStatus` and `Crash` markers name the test; `path` is the
         // stripped form the aggregates use. Both are needed.
-        const fullTestId = data.test ?? data.name ?? '';
-        const path = normalizeTestPath(fullTestId);
+        const fullTestId = markerTestId(data);
+        const path = markerTestPath(fullTestId);
         if (path === null) {
             const status = data.status ?? '';
             if (DROP_WORTH_REPORTING.has(status)) {
@@ -424,59 +356,36 @@ export function parseTestMarkers(
             }
             continue;
         }
+        const outcome = runOutcome(runs, i);
+        if (outcome === null) {
+            continue;
+        }
 
         const start = startTime[i] ?? 0;
         const end = endTime[i] ?? 0;
-        let status = data.status ?? 'UNKNOWN';
-        if (status === 'FAIL' && data.color === 'green') {
-            status = 'EXPECTED-FAIL';
-        } else if (status === 'PASS' && data.expected !== undefined && data.expected !== 'PASS') {
-            // A test the manifest annotated `fail-if` that passed anyway: the
-            // annotation is now wrong, and that is a thing the push changed.
-            // `FAILURE_STATUSES` has always listed `UNEXPECTED-PASS` and this
-            // command could not produce it — `data.expected` appeared nowhere
-            // in this file — so a shared constant named a value only one of
-            // its two consumers could ever emit. `site/try.ts:455` is the
-            // branch this mirrors, in the same position in the same chain.
-            status = 'UNEXPECTED-PASS';
-        } else if (
-            ['TIMEOUT', 'FAIL', 'CRASH', 'PASS'].includes(status) &&
-            parallelRanges.length > 0
-        ) {
-            status += overlaps(start, end, parallelRanges) ? '-PARALLEL' : '-SEQUENTIAL';
+        const { status } = outcome;
+        let { message } = outcome;
+        // All of the run's lines are kept, with the `profile uploaded in …`
+        // notices partitioned out so no caller has to spot a URL in the list.
+        const lines: MessageDetail[] = [];
+        for (const line of outcome.lines) {
+            const text = statusLineText(line);
+            if (text !== null) {
+                lines.push({
+                    message: text,
+                    status: line.name,
+                    stack: resolveStack(markers.stack?.[line.marker], thread!),
+                });
+            }
         }
-
-        let message = normalizeMessage(data.message ?? null);
-        // A failing test's messages come from the `TestStatus` markers logged
-        // inside its execution, and the first of them overrides the `Test`
-        // marker's own `message` when there is one — `old/try.html:983` assigns
-        // `allMessages[0].message` over whatever it had. It is usually the
-        // only message there is: the `Test` marker has no `message` field for
-        // a plain assertion failure, so without this every `FAIL` on the push
-        // looks message-less. Measured on push 7d16bff8, that was 12 of the 26
-        // failing tests, including all three of its permanent failures.
-        //
-        // All of them are kept, not just the first, with the `profile uploaded in
-        // …` notices partitioned out so no caller has to spot a URL in the list.
+        const partitioned = partitionMarkerMessages(lines);
+        const details = lines.filter((line) => uploadedProfileName(line.message) === null);
         let minidump: string | null = null;
-        let details: MessageDetail[] = [];
-        let partitioned: PartitionedMessages = { messages: [], profileFilenames: [] };
-        if (status.startsWith('FAIL') || status.startsWith('TIMEOUT') || status === 'ERROR') {
-            partitioned = partitionMarkerMessages(messagesInRange(fullTestId, start, end));
-            message = partitioned.messages[0] ?? message;
-            details = markersInRange(fullTestId, start, end)
-                .filter((marker) => uploadedProfileName(marker.message) === null)
-                .map((marker) => ({
-                    message: marker.message,
-                    status: marker.statusName,
-                    stack: marker.stack,
-                }));
-        }
-        if (status.startsWith('CRASH')) {
+        if (data.status === 'CRASH') {
             // Claim the crash marker inside this test's range, so it is not
-            // also emitted as a synthetic entry below. Matched on the raw
-            // `data.test`, which still carries the manifest prefix the path
-            // above had stripped.
+            // also emitted as a synthetic entry below, even when the crash was
+            // expected. Matched on the raw `data.test`, which still carries the
+            // manifest prefix the path above had stripped.
             const matching = crashMarkers.find(
                 (crash) =>
                     !crash.consumed &&
@@ -486,8 +395,10 @@ export function parseTestMarkers(
             );
             if (matching !== undefined) {
                 matching.consumed = true;
-                message ??= normalizeMessage(matching.signature);
-                minidump = matching.minidump;
+                if (status === 'CRASH') {
+                    message ??= normalizeMessage(matching.signature);
+                    minidump = matching.minidump;
+                }
             }
         }
 
@@ -500,7 +411,7 @@ export function parseTestMarkers(
             jobName: job.jobName,
             taskId: job.taskId,
             retryId: job.retryId,
-            isRerun: retryRanges.length > 0 && overlaps(start, end, retryRanges),
+            isRerun: outcome.isRerun,
             start,
             duration: end - start,
             minidump,

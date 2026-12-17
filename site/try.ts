@@ -8,7 +8,8 @@
  * | --- | --- | --- |
  * | `lib/` | data and derivations: config stats, test stats, the bucket hash, chunk stripping, status classification | node tests, shared with the CLI |
  * | `site/try-view.ts` | the view model — every decision, and everything naming an id, a class or a glyph | `test/try-view.test.ts`, no DOM |
- * | `site/try-flakiness-worker.ts` | the worker, as its own esbuild entry point | the browser run |
+ * | `site/try-profile-worker.ts` | the profile worker, as its own esbuild entry point | `test/try-parity.test.ts` |
+ * | `site/try-flakiness-worker.ts` | the flakiness worker, as its own esbuild entry point | the browser run |
  * | this file | turning those decisions into elements, and the interactions | the browser parity run |
  *
  * ## What the migration removes
@@ -36,19 +37,14 @@
  *
  * ## The two workers
  *
- * This page runs two, and they were migrated differently for a reason worth
- * stating because it is the only asymmetry here:
+ * This page runs two, each its own esbuild entry point; see
+ * `tools/build-pages.ts` for how the bundled text reaches the page.
  *
- * - **The profile worker** (`WORKER_CODE`, below) is unchanged, still a template
- *   literal. Measured: the old page's copy has **zero `${}` interpolations** and
- *   references nothing outside itself, so it is already a complete program and
- *   bundling cannot touch it. Rewriting it as an entry point would have been
- *   churn with a real risk of changing marker semantics.
- * - **The flakiness worker** could not survive bundling at all, because the old
- *   page built it by `.toString()`-ing six `common-test-data.js` functions. It
- *   is now `site/try-flakiness-worker.ts`, its own esbuild entry point; see that
- *   file's comment for the failure mode, and `tools/build-pages.ts` for how the
- *   bundled text reaches the page.
+ * - **The profile worker**, `site/try-profile-worker.ts`, reads a job's profile
+ *   into timings. It imports from `lib/` the rules it shares with `fx-tests try`.
+ * - **The flakiness worker**, `site/try-flakiness-worker.ts`. The old page built
+ *   it by `.toString()`-ing six `common-test-data.js` functions, which could not
+ *   survive bundling; see that file's comment for the failure mode.
  *
  * ## Declared divergences from `try.html`
  *
@@ -169,9 +165,7 @@
  *
  *     The pass now happens inside `normalizeMessage`, once, which is where
  *     `cli/commands/try.ts` always had it. `lib/model/failure-message.ts` owns
- *     the rule and the measurement; the worker keeps a copy because a Blob
- *     worker cannot import, and `test/try-parity.test.ts` pins the copy against
- *     the shared function so they cannot drift.
+ *     the rule and the measurement, and the profile worker imports it.
  *
  *  9. **The `<manifest>:` prefix is stripped for all three marker kinds, not
  *     one.** The second entry that changes an output value. Upstream stripped it
@@ -179,7 +173,7 @@
  *     `Text` branch and the synthetic-crash loop emitted the raw id — and a path
  *     carrying its prefix matches nothing on central, which showed two known
  *     intermittents as introduced by the push. `lib/model/test-path.ts` owns the
- *     rule; the worker keeps a pinned copy, as it does for `normalizeMessage`.
+ *     rule, and the profile worker imports it.
  *
  * 10. **Each failure section's heading carries its row count as ` — N`.**
  *     Upstream's headings are the bare words (`old/try.html:1774`, `:1779`). The
@@ -218,10 +212,12 @@
 
 import { OLD_RESOURCE_USAGE_PROFILE_PATH, resourceUsageProfilePath } from '../lib/links.ts';
 import { stripChunkSuffix } from '../lib/model/job-name.ts';
+import { splitTestPath } from '../lib/model/wpt-path.ts';
 import { el, searchBox } from './drilldown-render.ts';
 import { fetchFlakiness, mitten, paintFlakinessCell } from './flakiness-fetch.ts';
 import { type AssertionItem, renderAssertionItem } from './assertion-render.ts';
 import { taskPageUrl, testRowLink } from './test-link.ts';
+import type { ProfileRequest, ProfileResponse } from './try-profile-worker.ts';
 import {
     type ConsoleFailure,
     type FailingTest,
@@ -392,276 +388,28 @@ function requireInput(id: string): HTMLInputElement {
 
 // --- the profile worker ---------------------------------------------------
 //
-// Unchanged from `old/try.html:862`. See the module comment: it has zero `${}`
-// interpolations and references nothing outside itself, so bundling cannot
-// touch it and rewriting it would risk changing marker semantics for no gain.
-//
 // It receives an ArrayBuffer by transfer, decodes and parses the JSON, extracts
 // the test timings and posts them back. No network access needed.
 
-const WORKER_CODE = String.raw`
-'use strict';
-
-// The CRLF pass is the one line of this worker that is NOT upstream's, and it
-// is a declared divergence (see the module comment's numbered list). Upstream
-// normalized line endings at one of the two call sites -- the Test marker,
-// old/try.html:973 -- and not at the TestStatus marker at :948, which overrides
-// it for FAIL, TIMEOUT and ERROR and is therefore the common path. Left as
-// upstream had it, the same failure on Windows and on Linux is two message
-// groups that render identically, because the only difference is a carriage
-// return. lib/model/failure-message.ts owns the rule and records the
-// measurement; this copy exists because a Web Worker built from a Blob cannot
-// import, and test/try-parity.test.ts pins the two against each other.
-function normalizeMessage(message) {
-    return message
-        ?.replace(/\r\n/g, '\n')
-        .replace(/task_\d+/g, 'task_id')
-        .replace(/\nRejection date: [^\n]+/g, '')
-        .replace(/Test ran for \d+s/g, 'Test ran for Xs');
+/**
+ * The bundled `site/try-profile-worker.ts`, as a URL to start workers from.
+ *
+ * A missing entry throws, for the reasons `initFlakinessWorker` gives in
+ * `site/flakiness-fetch.ts`.
+ */
+function profileWorkerUrl(): string {
+    const source = globalThis.__workers?.['try-profile-worker.ts'];
+    if (source === undefined) {
+        throw new Error(
+            'try-profile-worker.ts was not inlined by the build. The page cannot ' +
+                'read a profile without it; check the <!-- worker: --> directive ' +
+                'in the page’s HTML.'
+        );
+    }
+    return URL.createObjectURL(new Blob([source], { type: 'application/javascript' }));
 }
 
-// The path derivation, one rule for all three marker kinds; upstream had it in
-// the Test branch only (old/try.html:990). Anchored on the .toml/.ini extension
-// rather than the first colon because this now runs over the free-form Text
-// marker too, where an unanchored rule would corrupt a URL or a Windows path
-// into something that still looks like a test path. lib/model/test-path.ts owns
-// the rule; this copy exists because a Blob worker cannot import, and
-// test/try-parity.test.ts pins the two against each other.
-function stripManifestPrefix(id) {
-    return id.replace(/^[^:]+\.(?:toml|ini):/, '').replace(/\s+\(finished\)$/, '').trim();
-}
-
-function isTestFilePath(path) {
-    return /\.(js|html|xhtml)$/.test(path);
-}
-
-function normalizeTestPath(id) {
-    if (id === null || id === undefined || id === '') return null;
-    const path = stripManifestPrefix(id);
-    return isTestFilePath(path) ? path : null;
-}
-
-function extractTextRanges(markers, text) {
-    const ranges = [];
-    for (let i = 0; i < markers.length; i++) {
-        const data = markers.data[i];
-        if (data?.type === 'Text' && data.text === text) {
-            ranges.push({ start: markers.startTime[i], end: markers.endTime[i] });
-        }
-    }
-    return ranges;
-}
-
-function isInRange(testStart, testEnd, ranges) {
-    for (const r of ranges) {
-        if (testStart < r.end && testEnd > r.start) return true;
-    }
-    return false;
-}
-
-function resolveStack(stackIndex, thread) {
-    const { stackTable, frameTable, funcTable, stringArray } = thread;
-    if (!stackTable || !frameTable || !funcTable || stackIndex == null) return null;
-    const frames = [];
-    let idx = stackIndex;
-    while (idx != null && idx >= 0) {
-        const frameIdx = stackTable.frame[idx];
-        const funcIdx = frameTable.func[frameIdx];
-        const name = stringArray[funcTable.name[funcIdx]] || '?';
-        const file = funcTable.fileName != null ? stringArray[funcTable.fileName[funcIdx]] : null;
-        const line = frameTable.line ? frameTable.line[frameIdx] : null;
-        let frame = name;
-        if (file) {
-            frame += ' @ ' + file;
-            if (line != null && line >= 0) frame += ':' + line;
-        }
-        frames.push(frame);
-        idx = stackTable.prefix[idx];
-    }
-    return frames.length ? frames.join('\n') : null;
-}
-
-function extractTestTimings(profile) {
-    if (!profile?.threads?.[0]) return [];
-    const thread = profile.threads[0];
-    const { markers, stringArray } = thread;
-    if (!markers?.data || !markers?.name || !stringArray) return [];
-
-    const parallelRanges = extractTextRanges(markers, 'parallel');
-    // The harness wraps reruns of initially-failing tests in a "retry" marker.
-    const retryRanges = extractTextRanges(markers, 'retry');
-
-    const crashMarkers = [];
-    for (let i = 0; i < markers.length; i++) {
-        const data = markers.data[i];
-        if (data?.type === 'Crash' && data.test) {
-            crashMarkers.push({
-                testPath: data.test,
-                startTime: markers.startTime[i],
-                signature: data.signature || null,
-                minidump: data.minidump || null,
-            });
-        }
-    }
-
-    const failStringId = stringArray.indexOf('FAIL');
-    const errorStringId = stringArray.indexOf('ERROR');
-    const testStatusMarkers = [];
-    for (let i = 0; i < markers.length; i++) {
-        const nameId = markers.name[i];
-        if (nameId !== failStringId && nameId !== errorStringId) continue;
-        const data = markers.data[i];
-        if (!data || data.type !== 'TestStatus' || !data.test) continue;
-        const stack = markers.stack ? resolveStack(markers.stack[i], thread) : null;
-        testStatusMarkers.push({
-            test: data.test,
-            nameId,
-            time: markers.startTime[i],
-            message: normalizeMessage(data.message),
-            statusName: stringArray[nameId],
-            stack,
-        });
-    }
-    testStatusMarkers.sort((a, b) => a.test.localeCompare(b.test) || a.time - b.time);
-
-    const testStringId = stringArray.indexOf('test');
-    const timings = [];
-
-    for (let i = 0; i < markers.length; i++) {
-        if (markers.name[i] !== testStringId) continue;
-        const data = markers.data[i];
-        if (!data) continue;
-
-        let testPath = null;
-        let fullTestId = null;
-        let status = 'UNKNOWN';
-        let message = null;
-        let allMessages = [];
-
-        if (data.type === 'Test') {
-            fullTestId = data.test || data.name;
-            testPath = fullTestId;
-            status = data.status || 'UNKNOWN';
-            // The inline CRLF replace upstream had here (old/try.html:973) is
-            // gone: normalizeMessage does it for both call sites now, which is
-            // the point of moving it there.
-            message = normalizeMessage(data.message);
-
-            if (status === 'FAIL' && data.color === 'green') {
-                status = 'EXPECTED-FAIL';
-            } else if (status === 'PASS' && data.expected && data.expected !== 'PASS') {
-                status = 'UNEXPECTED-PASS';
-            } else if (['TIMEOUT', 'FAIL', 'CRASH', 'PASS'].includes(status) && parallelRanges.length) {
-                status += isInRange(markers.startTime[i], markers.endTime[i], parallelRanges)
-                    ? '-PARALLEL' : '-SEQUENTIAL';
-            }
-
-            if (status.startsWith('FAIL') || status.startsWith('TIMEOUT') || status === 'ERROR') {
-                const testStartTime = markers.startTime[i];
-                const testEndTime = markers.endTime[i];
-                for (const m of testStatusMarkers) {
-                    if (m.test === fullTestId && m.time >= testStartTime && m.time <= testEndTime) {
-                        if (m.message) {
-                            const entry = { message: m.message, status: m.statusName };
-                            if (m.stack) entry.stack = m.stack;
-                            allMessages.push(entry);
-                        }
-                    }
-                }
-                if (allMessages.length > 0) {
-                    message = allMessages[0].message;
-                }
-            }
-
-        } else if (data.type === 'Text') {
-            testPath = data.text;
-            if (testPath?.startsWith('replaying full log for ')) continue;
-            status = 'UNKNOWN';
-        } else {
-            continue;
-        }
-
-        // One derivation for both branches; upstream stripped in the Test branch
-        // alone and then applied the .js filter to both.
-        testPath = normalizeTestPath(testPath);
-        if (testPath === null) continue;
-
-        const timing = {
-            path: testPath,
-            duration: markers.endTime[i] - markers.startTime[i],
-            status,
-            timestamp: profile.meta.startTime + markers.startTime[i],
-            allMessages,
-        };
-        if (retryRanges.length && isInRange(markers.startTime[i], markers.endTime[i], retryRanges)) {
-            timing.isRetry = true;
-        }
-        if (message) timing.message = message;
-
-        if (status.startsWith('CRASH')) {
-            const matchingCrash = crashMarkers.find(
-                c => c.testPath === fullTestId &&
-                     c.startTime >= markers.startTime[i] &&
-                     c.startTime <= markers.endTime[i]
-            );
-            if (matchingCrash) {
-                matchingCrash.consumed = true;
-                if (matchingCrash.signature) timing.crashSignature = matchingCrash.signature;
-                if (matchingCrash.minidump) timing.minidump = matchingCrash.minidump;
-            }
-        }
-
-        timings.push(timing);
-    }
-
-    // Surface crashes that weren't attributed to a running test (e.g. crashes
-    // during manifest teardown/shutdown, recorded against a .toml/.ini path).
-    // Without this they'd be invisible whenever the job also has another test
-    // failure, since the log-based fallback only runs for jobs with no blamed
-    // failure at all. Emit one synthetic CRASH timing per such crash.
-    // Stripped, but the .js filter is NOT applied: a crash recorded against a
-    // .toml manifest is what this loop exists to surface, so it keeps that row
-    // where cli/commands/try.ts drops it.
-    for (const c of crashMarkers) {
-        if (c.consumed || !c.testPath) continue;
-        const timing = {
-            path: stripManifestPrefix(c.testPath),
-            duration: 0,
-            status: 'CRASH',
-            timestamp: profile.meta.startTime + c.startTime,
-            allMessages: [],
-        };
-        if (c.signature) {
-            timing.crashSignature = c.signature;
-            timing.message = c.signature;
-        }
-        if (c.minidump) timing.minidump = c.minidump;
-        timings.push(timing);
-    }
-    return timings;
-}
-
-self.onmessage = function(e) {
-    const { id, buffer, jobName, taskId, retryId } = e.data;
-    try {
-        const json = new TextDecoder().decode(buffer);
-        const profile = JSON.parse(json);
-        const timings = extractTestTimings(profile);
-        for (const t of timings) {
-            t.jobName = jobName;
-            t.taskId = taskId;
-            t.retryId = retryId;
-        }
-        self.postMessage({ id, timings });
-    } catch (err) {
-        self.postMessage({ id, timings: [], error: err.message });
-    }
-};
-`;
-
-const workerUrl = URL.createObjectURL(
-    new Blob([WORKER_CODE], { type: 'application/javascript' })
-);
+const workerUrl = profileWorkerUrl();
 
 /** Cap at 8 to avoid lock contention on the memory allocator. `old/try.html:1088`. */
 const NUM_WORKERS = Math.min(navigator.hardwareConcurrency || 4, 8);
@@ -709,22 +457,15 @@ function processJobsWithWorkers(
             for (const worker of workers) worker.terminate();
             resolve({ timings: [], workers: [] });
         });
-        interface PendingBuffer {
-            id: number;
-            buffer: ArrayBuffer;
-            jobName: string;
-            taskId: string;
-            retryId: number;
-        }
-        const pendingBuffers: PendingBuffer[] = [];
+        const pendingBuffers: ProfileRequest[] = [];
 
-        const sendToWorker = (worker: Worker, item: PendingBuffer): void => {
+        const sendToWorker = (worker: Worker, item: ProfileRequest): void => {
             worker.postMessage(item, [item.buffer]);
         };
 
-        const onWorkerMessage = (worker: Worker, event: MessageEvent): void => {
-            const { timings } = event.data as { timings?: Timing[] };
-            if (timings !== undefined && timings.length > 0) {
+        const onWorkerMessage = (worker: Worker, event: MessageEvent<ProfileResponse>): void => {
+            const { timings } = event.data;
+            if (timings.length > 0) {
                 allTimings.push(...timings);
             }
             completed++;
@@ -747,7 +488,7 @@ function processJobsWithWorkers(
             };
         }
 
-        const enqueueBuffer = (item: PendingBuffer): void => {
+        const enqueueBuffer = (item: ProfileRequest): void => {
             const idle = idleWorkers.pop();
             if (idle !== undefined) {
                 sendToWorker(idle, item);
@@ -1929,7 +1670,7 @@ function renderJobDetailRow(
     const builds = extractBuildTypes(job.jobName);
     const profilerUrl = getProfilerUrl(
         { taskId: job.taskId, retryId: job.retryId, jobName: job.jobName, date: pushTime },
-        test.path.split('/').pop()
+        splitTestPath(test.path).name
     );
 
     const jobStatuses = new Set<string>();
@@ -2418,7 +2159,7 @@ function profilerLink(
         profile.retryId,
         profile.filename
     );
-    const leaf = testPath.split('/').pop();
+    const leaf = splitTestPath(testPath).name;
     const url = getProfilerUrl({
         profile: artifactUrl,
         profileName: `${profile.jobName} — ${leaf}`,

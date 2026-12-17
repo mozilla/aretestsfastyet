@@ -48,6 +48,7 @@ import type { DecodedTimingFile } from '../lib/formats/decode.ts';
 import type { ConfigStats } from '../lib/query/config-stats.ts';
 import type { TestStats } from '../lib/query/test-stats.ts';
 import { computeTestStats } from '../lib/query/test-stats.ts';
+import { isHarness } from '../lib/model/harness.ts';
 import { coverageOf } from '../lib/query/coverage.ts';
 import {
     type TestView,
@@ -272,6 +273,8 @@ test('the independent raw reader agrees with coverageOf on every config', () => 
 
 /** The page's view model for one corpus entry, built as `site/test.ts` builds it. */
 function pageView(entry: Candidate, harness: string): TestView {
+    // The CLI's JSON says the harness as a string.
+    assert.ok(isHarness(harness), harness);
     return buildTestView(entry.file, {
         testId: entry.testId,
         testPath: entry.path,

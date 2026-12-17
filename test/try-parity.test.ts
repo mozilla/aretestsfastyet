@@ -39,18 +39,16 @@
  * divergences declared at the bottom of this file.
  */
 
-import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import type { TreeherderJob } from '../lib/sources/treeherder.ts';
 import { normalizeMessage } from '../lib/model/failure-message.ts';
-import {
-    isTestFilePath,
-    normalizeTestPath,
-    stripManifestPrefix,
-} from '../lib/model/test-path.ts';
+import { normalizeTestPath } from '../lib/model/test-path.ts';
 import { type DroppedMarker, parseTestMarkers } from '../cli/commands/try.ts';
+import { extractTestTimings } from '../site/try-profile-worker.ts';
+import { RUN_STATUS_SCENARIOS, scenariosProfile } from './run-status-scenarios.ts';
+import { statusLineData, testMarkerData } from './profile-markers.ts';
 import { sampleProfile } from './task-fixture.ts';
 import {
     type FailingTest,
@@ -321,9 +319,42 @@ test('the synthesized profiles re-parse to the pinned push, bar the two divergen
     }
 });
 
+test('the page worker re-reads the synthesized profiles to the pinned push, row for row', () => {
+    // The fixture is what the page's worker made of the real profiles, so this
+    // pins its rows: the two manifest rows and the crash messages included,
+    // which is where it differs from the CLI's parser above. Stacks are not
+    // compared; `synthProfile` writes none.
+    const shape = (timing: {
+        path: string;
+        status: string;
+        isRetry?: boolean | undefined;
+        message?: string | undefined;
+        allMessages: { message: string }[];
+        crashSignature?: string | undefined;
+        minidump?: string | undefined;
+    }): string =>
+        JSON.stringify([
+            timing.path,
+            timing.status,
+            timing.isRetry === true,
+            timing.message ?? null,
+            timing.allMessages.map((entry) => entry.message),
+            timing.crashSignature ?? null,
+            timing.minidump ?? null,
+        ]);
+
+    let rows = 0;
+    for (const [key, timings] of timingsByRun(PUSH)) {
+        const reread = extractTestTimings(synthProfile(timings));
+        assert.deepEqual(reread.map(shape).sort(), timings.map(shape).sort(), `run ${key}`);
+        rows += reread.length;
+    }
+    assert.equal(rows, 180, 'every row of the pinned push');
+});
+
 test('the pinned push carries no execution-mode suffix, which the synthesis relies on', () => {
     // `synthProfile` emits no `parallel` Text marker. Both parsers append
-    // `-PARALLEL`/`-SEQUENTIAL` to a FAIL/TIMEOUT/CRASH/PASS **only when such a
+    // `-PARALLEL`/`-SEQUENTIAL` to a PASS, FAIL or TIMEOUT **only when such a
     // range exists**, so emitting one would rewrite every status in the push
     // and the comparison would be of statuses neither side's real data has.
     // Skipping it is only safe while the fixture has none, so that is asserted
@@ -474,8 +505,8 @@ test('every shared row agrees field by field', async () => {
     // field", over all 26 shared rows rather than a spot check.
     //
     // Both sides are on `lib/`… except that they are not, for `try`: the push
-    // is parsed by `site/try.ts`'s worker on one side and
-    // `cli/commands/try.ts`'s `parseTestMarkers` on the other, and the
+    // is parsed by the page's worker (`site/try-profile-worker.ts`) on one side
+    // and `cli/commands/try.ts`'s `parseTestMarkers` on the other, and the
     // aggregation is `site/try-view.ts`'s `aggregateFailures` against the
     // command's own inline accumulation. So this is a genuine two-implementation
     // comparison and not a tautology — which is why 0 differences over 26 rows
@@ -848,8 +879,8 @@ const DIVERGENCES: Divergence[] = [
         reason:
             'A crash during manifest teardown is recorded against the `.toml`, with no running ' +
             'test to attribute it to. The page emits it as a synthetic row keyed on that path ' +
-            "(`site/try.ts:565-580` keeps `c.testPath` unconditionally), so a manifest appears " +
-            "in a table of tests. The CLI re-checks the test extension and drops it " +
+            '(the crash loop of `site/try-profile-worker.ts` has no file filter), so a manifest ' +
+            'appears in a table of tests. The CLI re-checks the test extension and drops it ' +
             '(`cli/commands/try.ts:828`): the path cannot be joined against the central ' +
             'aggregates, so every per-test column the command would print for it — flakiness, ' +
             'pre-existing rate, run counts — is unanswerable, and a row of blanks reads as ' +
@@ -881,7 +912,7 @@ const DIVERGENCES: Divergence[] = [
             'FOUND BY THIS FILE, and not previously declared. When a `Crash` marker falls inside ' +
             "a test's execution range, the CLI sets `message ??= signature` " +
             '(`cli/commands/try.ts:797`) while the page records the signature only in ' +
-            "`crashSignature` and leaves `message` unset (`site/try.ts:552-556`), so " +
+            '`crashSignature` and leaves `message` unset (`site/try-profile-worker.ts`), so ' +
             '`messagesOf` returns nothing for it. Both do set the message for an *unclaimed* ' +
             'crash, so the two branches disagree with each other as well as across the sides. ' +
             'Measured on this push: 2 of the 4 crash timings, on ' +
@@ -945,131 +976,157 @@ test('the claimed-crash message divergence is exactly as large as declared', asy
     assert.equal(declared.cli, claimedWithoutPageMessage);
 });
 
-// --- normalizeMessage: the shared rule, and the worker's copy of it --------
+// --- the page's worker: the shared rules, through the rows it emits ---------
 
 /**
- * ## Why the worker gets its own assertions
- *
- * `site/try.ts`'s profile worker is a `String.raw` template compiled from a
- * Blob, so it cannot import `lib/model/failure-message.ts` and has to carry a
- * copy of `normalizeMessage`. A copy is exactly the thing that produced the
- * divergence in the first place — upstream's two call sites disagreed about
- * CRLF for as long as the page existed — so the copy is pinned here against
- * the shared function on inputs chosen to separate them.
- *
- * The worker's source is read out of `site/try.ts` and evaluated, rather than
- * reimplemented in this file. Reimplementing it would be the defect this
- * repository names as dominant: the expected value would derive from a
- * second-guess at the thing under test, and both could be wrong together.
+ * `site/try-profile-worker.ts` imports the rules it shares with the CLI, so there
+ * is no copy of them to pin. What can still drift is its own loop, which decides
+ * the rule a marker goes through. So the tests below run its `extractTestTimings`
+ * and the CLI's `parseTestMarkers` over one profile and compare the rows.
  */
-const WORKER_SOURCE = readFileSync(
-    new URL('../site/try.ts', import.meta.url),
-    'utf8'
-);
 
-/** The worker's own `normalizeMessage`, lifted out of the template literal. */
-function workerNormalizeMessage(): (message: string | null | undefined) => string | null {
-    const start = WORKER_SOURCE.indexOf('function normalizeMessage(message) {');
-    assert.ok(start > 0, 'the worker still defines normalizeMessage');
-    const end = WORKER_SOURCE.indexOf('\n}', start);
-    assert.ok(end > start);
-    const source = WORKER_SOURCE.slice(start, end + 2);
-    // The worker's copy returns `undefined` for absent input, the shared one
-    // `null`; the wrapper folds that so the comparisons below are about the
-    // substitutions. The difference itself is asserted separately.
-    const fn = new Function(`${source}; return normalizeMessage;`)() as (
-        m: string | null | undefined
-    ) => string | undefined;
-    return (message) => fn(message) ?? null;
+const XPCSHELL_JOB = { jobName: 'test-linux/opt-xpcshell', taskId: 'T', retryId: 0 } as TreeherderJob;
+
+/** A profile of `Test` markers, each in a time slot of its own. */
+function testMarkersProfile(markers: readonly Record<string, unknown>[]): unknown {
+    return {
+        meta: { startTime: 0 },
+        threads: [
+            {
+                stringArray: ['test'],
+                markers: {
+                    length: markers.length,
+                    name: markers.map(() => 0),
+                    data: markers.map((marker) => testMarkerData({ type: 'Test', ...marker })),
+                    startTime: markers.map((_, index) => index * 10),
+                    endTime: markers.map((_, index) => index * 10 + 5),
+                },
+            },
+        ],
+    };
 }
 
-/**
- * The worker's own path helpers, lifted out of the template literal.
- *
- * Same technique as `workerNormalizeMessage` and for the same reason: evaluating
- * the shipped source beats restating it, because a restatement can be wrong in
- * the same way the copy is and then both agree on nothing.
- */
-function workerPathHelpers(): {
-    stripManifestPrefix: (id: string) => string;
-    isTestFilePath: (path: string) => boolean;
-    normalizeTestPath: (id: string | null | undefined) => string | null;
-} {
-    const start = WORKER_SOURCE.indexOf('function stripManifestPrefix(id) {');
-    assert.ok(start > 0, 'the worker still defines stripManifestPrefix');
-    const end = WORKER_SOURCE.indexOf('function extractTextRanges', start);
-    assert.ok(end > start, 'the three path helpers are still contiguous');
-    const source = WORKER_SOURCE.slice(start, end);
-    for (const name of ['isTestFilePath', 'normalizeTestPath']) {
-        assert.ok(source.includes(`function ${name}(`), `the worker still defines ${name}`);
+/** One message, on a skipped test's own marker or on a failure line of a failed one. */
+function messageProfile(message: string, on: 'Test' | 'TestStatus'): unknown {
+    const id = 'a/b/test_x.js';
+    if (on === 'Test') {
+        return testMarkersProfile([{ test: id, status: 'SKIP', message }]);
     }
-    return new Function(
-        `${source}; return { stripManifestPrefix, isTestFilePath, normalizeTestPath };`
-    )() as ReturnType<typeof workerPathHelpers>;
+    return {
+        meta: { startTime: 0 },
+        threads: [
+            {
+                stringArray: ['test', 'FAIL'],
+                markers: {
+                    length: 2,
+                    name: [1, 0],
+                    data: [
+                        statusLineData('FAIL', { type: 'TestStatus', test: id, message }),
+                        { type: 'Test', test: id, status: 'FAIL', color: 'orange' },
+                    ],
+                    startTime: [1, 0],
+                    endTime: [1, 5],
+                },
+            },
+        ],
+    };
 }
 
 /**
- * ## Why this test exists, and what it caught
- *
- * The worker's comment claimed this file pinned its copies of the path rule. It
- * did not — grepping this file for the three symbols returned nothing — so the
- * copies could drift freely, which is the exact condition that produced the
- * `normalizeMessage` divergence upstream. A comment asserting coverage that does
- * not exist is worse than no comment, so either the assertion or the claim had to
- * go; this is the assertion.
- *
  * The inputs are chosen to separate the anchored rule from the two unanchored
  * spellings that preceded it, because that is where a silent drift would land:
  * a URL and a Windows path both carry a colon, and both survive the extension
  * filter, so getting them wrong emits a corrupted path rather than dropping it.
  */
-test('the worker copies of the path rule match the shared ones', () => {
-    const worker = workerPathHelpers();
-    const cases: string[] = [
+test('the worker and the CLI derive the same path from a marker id', () => {
+    // `null`: not a path, so no row.
+    const cases: [id: string, path: string | null][] = [
         // The prefix the rule is for, bare filename and full-path spellings.
-        'xpcshell-remote.toml:toolkit/x/test_a.js',
-        'mochitest.ini:dom/base/test/test_b.html',
-        'browser/components/urlbar/tests/browser-tips/browser-nova.toml:browser/x/browser.toml',
+        ['xpcshell-remote.toml:toolkit/x/test_a.js', 'toolkit/x/test_a.js'],
+        ['mochitest.ini:dom/base/test/test_b.html', 'dom/base/test/test_b.html'],
+        ['browser/components/urlbar/tests/browser-tips/browser-nova.toml:browser/x/test_c.js', 'browser/x/test_c.js'],
         // The two shapes an unanchored rule corrupts.
-        'http://mochi.test:8888/tests/dom/test_x.html',
-        'C:/builds/foo/test_a.js',
+        ['http://mochi.test:8888/tests/dom/test_x.html', 'http://mochi.test:8888/tests/dom/test_x.html'],
+        ['C:/builds/foo/test_a.js', 'C:/builds/foo/test_a.js'],
         // The suffix, and both together.
-        'dom/base/test/test_c.html (finished)',
-        'xpcshell.toml:toolkit/x/test_d.js (finished)',
-        // Not test paths.
-        'toolkit/components/extensions/test/xpcshell/xpcshell.toml',
-        'testAddTaskSkip',
-        'replaying full log for dom/base/test/test_e.html',
-        '',
+        ['dom/base/test/test_c.html (finished)', 'dom/base/test/test_c.html'],
+        ['xpcshell.toml:toolkit/x/test_d.js (finished)', 'toolkit/x/test_d.js'],
+        // What ran is a test whatever its extension: the id of a run is the
+        // path of a file, which a manifest is too.
+        ['dom/base/test/test_e.xml', 'dom/base/test/test_e.xml'],
+        ['layout/reftests/bugs/1.svg', 'layout/reftests/bugs/1.svg'],
+        ['toolkit/components/extensions/test/xpcshell/xpcshell.toml', 'toolkit/components/extensions/test/xpcshell/xpcshell.toml'],
+        // The name of a selftest function, and no name at all.
+        ['testAddTaskSkip', null],
+        ['xpcshell.toml:testAddTaskSkip', null],
+        ['', null],
+        // A directory.
+        ['dom/base/test', null],
+        ['/css/css-sizing', null],
+        // A pytest test is not the file it is in, whatever its parameter looks like.
+        ['testing/mochitest/tests/python/test_mochitest_integration.py::test_output_pass[plain-selftest]', null],
+        ['testing/mochitest/tests/python/test_x.py::test_y[a/b.html]', null],
+        // wpt ids are URLs, variant included; a wpt test can have any extension.
+        ['/dom/nodes/Node-cloneNode.html', 'testing/web-platform/tests/dom/nodes/Node-cloneNode.html'],
+        ['/close-watcher/basic.html?dialog', 'testing/web-platform/tests/close-watcher/basic.html?dialog'],
+        [
+            '/fetch/a.any.worker.html?url=/common/b.html#frag',
+            'testing/web-platform/tests/fetch/a.any.worker.html?url=/common/b.html#frag',
+        ],
+        ['/_mozilla/dom/classList.html', 'testing/web-platform/mozilla/tests/dom/classList.html'],
+        [
+            '/webdriver/tests/classic/get_title/get.py',
+            'testing/web-platform/tests/webdriver/tests/classic/get_title/get.py',
+        ],
+        [
+            '/svg/painting/reftests/paint-order-001.svg',
+            'testing/web-platform/tests/svg/painting/reftests/paint-order-001.svg',
+        ],
+        // A variant that holds `::` is not a pytest id.
+        [
+            '/css/css-view-transitions/web-animations-api-parse-pseudo-argument.html?first-pseudo=::view-transition-group(first)',
+            'testing/web-platform/tests/css/css-view-transitions/web-animations-api-parse-pseudo-argument.html?first-pseudo=::view-transition-group(first)',
+        ],
+        // Already a wpt repository path: a test, a variant.
+        ['testing/web-platform/tests/dom/a.xht', 'testing/web-platform/tests/dom/a.xht'],
+        ['testing/web-platform/tests/dom/a.html?v=/b/', 'testing/web-platform/tests/dom/a.html?v=/b/'],
     ];
-    for (const input of cases) {
-        assert.equal(
-            worker.stripManifestPrefix(input),
-            stripManifestPrefix(input),
-            `stripManifestPrefix disagrees on ${JSON.stringify(input)}`
+    for (const [id, path] of cases) {
+        const profile = testMarkersProfile([{ test: id, status: 'PASS' }]);
+        const expected = path === null ? [] : [path];
+        assert.deepEqual(
+            extractTestTimings(profile).map((row) => row.path),
+            expected,
+            `the worker on ${JSON.stringify(id)}`
         );
-        assert.equal(
-            worker.isTestFilePath(input),
-            isTestFilePath(input),
-            `isTestFilePath disagrees on ${JSON.stringify(input)}`
-        );
-        assert.equal(
-            worker.normalizeTestPath(input),
-            normalizeTestPath(input),
-            `normalizeTestPath disagrees on ${JSON.stringify(input)}`
+        assert.deepEqual(
+            parseTestMarkers(profile, XPCSHELL_JOB).map((row) => row.path),
+            expected,
+            `the CLI on ${JSON.stringify(id)}`
         );
     }
-    // The absent spellings, which only `normalizeTestPath` accepts.
-    assert.equal(worker.normalizeTestPath(null), normalizeTestPath(null));
-    assert.equal(worker.normalizeTestPath(undefined), normalizeTestPath(undefined));
+    // A marker that names no test at all.
+    const unnamed = testMarkersProfile([{ status: 'PASS' }]);
+    assert.deepEqual(extractTestTimings(unnamed), []);
+    assert.deepEqual(parseTestMarkers(unnamed, XPCSHELL_JOB), []);
+    // The id comes before the short name the harness writes beside it, which
+    // is read when there is no id.
+    for (const [marker, path] of [
+        [{ test: 'toolkit/x/test_a.js', name: 'test_a.js', status: 'PASS' }, 'toolkit/x/test_a.js'],
+        [{ test: '', name: 'toolkit/x/test_b.js', status: 'PASS' }, 'toolkit/x/test_b.js'],
+        [{ name: 'toolkit/x/test_c.js', status: 'PASS' }, 'toolkit/x/test_c.js'],
+    ] as const) {
+        const profile = testMarkersProfile([marker]);
+        assert.deepEqual(extractTestTimings(profile).map((row) => row.path), [path]);
+        assert.deepEqual(parseTestMarkers(profile, XPCSHELL_JOB).map((row) => row.path), [path]);
+    }
 });
 
 /**
  * The anchoring, stated as the values it protects.
  *
- * Separate from the parity test above: that one asserts the two copies agree,
- * which they would also do if both were wrong. This one asserts what the rule
- * must produce, so a change that "fixes" both copies the same wrong way fails.
+ * Separate from the test above, which reads the rule through the two parsers:
+ * this one asserts what the rule itself must produce.
  */
 test('a colon that is not a manifest prefix is left alone', () => {
     // Stripped: the prefix is a filename ending .toml/.ini.
@@ -1100,14 +1157,13 @@ test('a colon that is not a manifest prefix is left alone', () => {
 /**
  * The `Text` branch, which nothing else exercises.
  *
- * This change newly routes `site/try.ts`'s free-form `Text` marker through the
- * shared stripper, where it previously did not strip at all. The corpus contains
- * only colon-free range markers on that branch, so no fixture covers it and the
- * URL shape above is latent there rather than absent. Asserted directly on the
- * worker, since the CLI has no `Text` branch to compare against.
+ * The worker routes its free-form `Text` marker through the shared stripper,
+ * where upstream did not strip at all. The corpus contains only colon-free
+ * range markers on that branch, so no fixture covers it and the URL shape above
+ * is latent there rather than absent. Asserted directly on the worker, since the
+ * CLI has no `Text` branch to compare against.
  */
 test('the Text branch strips a manifest prefix and keeps a URL intact', () => {
-    const extract = workerExtractTestTimings();
     const textProfile = (text: string): unknown => ({
         meta: { startTime: 0 },
         threads: [
@@ -1124,7 +1180,7 @@ test('the Text branch strips a manifest prefix and keeps a URL intact', () => {
         ],
     });
     const pathsOf = (text: string): string[] =>
-        extract(textProfile(text)).map((timing) => timing.path);
+        extractTestTimings(textProfile(text)).map((timing) => timing.path);
 
     // A prefixed path on the Text branch: stripped, which upstream did not do.
     assert.deepEqual(pathsOf('xpcshell-remote.toml:toolkit/x/test_a.js'), [
@@ -1138,10 +1194,15 @@ test('the Text branch strips a manifest prefix and keeps a URL intact', () => {
     // A range marker: not a path, so no row.
     assert.deepEqual(pathsOf('parallel'), []);
     assert.deepEqual(pathsOf('selftests'), []);
+    // A plain text log names what ran: only a test file is a row.
+    assert.deepEqual(pathsOf('dom/base/test/test_e.xml'), ['dom/base/test/test_e.xml']);
+    assert.deepEqual(pathsOf('dom/base/test/mochitest.toml'), []);
+    assert.deepEqual(pathsOf('/css/css-sizing'), []);
+    // The harness's note on a failed test, which names its path.
+    assert.deepEqual(pathsOf('replaying full log for dom/base/test/test_e.html'), []);
 });
 
-test('the worker copy of normalizeMessage matches the shared one', () => {
-    const worker = workerNormalizeMessage();
+test('the worker and the CLI normalize a message the same way, on both markers', () => {
     // Inputs chosen so that a missing substitution shows up as an inequality
     // rather than being absorbed. The CRLF cases are the ones that used to
     // differ; the literals are written out here, not generated.
@@ -1153,14 +1214,18 @@ test('the worker copy of normalizeMessage matches the shared one', () => {
         'Test ran for 42s and gave up',
         'plain failure with no per-run parts',
         'crlf only\r\nsecond line',
-        '',
     ];
     for (const input of cases) {
-        assert.equal(
-            worker(input),
-            normalizeMessage(input),
-            `worker and lib disagree on ${JSON.stringify(input)}`
-        );
+        for (const on of ['Test', 'TestStatus'] as const) {
+            const profile = messageProfile(input, on);
+            const label = `${JSON.stringify(input)} on the ${on} marker`;
+            assert.equal(extractTestTimings(profile)[0]!.message, normalizeMessage(input), `worker: ${label}`);
+            assert.equal(
+                parseTestMarkers(profile, XPCSHELL_JOB)[0]!.message,
+                normalizeMessage(input),
+                `CLI: ${label}`
+            );
+        }
     }
 });
 
@@ -1175,10 +1240,13 @@ test('CRLF and LF spellings of one failure normalize to one message', () => {
     assert.equal(normalizeMessage(crlf), 'uncaught rejection\nstack frame');
     assert.equal(normalizeMessage(lf), normalizeMessage(crlf), 'one failure, one group');
 
-    // And the worker agrees, which is the half that used to be wrong.
-    const worker = workerNormalizeMessage();
-    assert.equal(worker(crlf), 'uncaught rejection\nstack frame');
-    assert.equal(worker(lf), worker(crlf));
+    // And the page's worker agrees, on the `TestStatus` marker too, which is the
+    // half that used to be wrong.
+    for (const on of ['Test', 'TestStatus'] as const) {
+        const fromCrlf = extractTestTimings(messageProfile(crlf, on))[0]!.message;
+        assert.equal(fromCrlf, 'uncaught rejection\nstack frame', `${on} marker`);
+        assert.equal(extractTestTimings(messageProfile(lf, on))[0]!.message, fromCrlf, `${on} marker`);
+    }
 
     // Without the CRLF pass the two differ by exactly the carriage return —
     // asserted so the test states what the old behaviour WAS, and fails if
@@ -1237,52 +1305,19 @@ test('absence normalizes to null, whichever way it is spelled', () => {
  * on one side is how the two drifted.
  */
 test('both sides turn an unexpected PASS into the same status', () => {
-    // The page's derivation still exists and is still spelled the way the
-    // hand-evaluated rule below assumes. Read off the source, so deleting the
-    // branch fails here rather than silently making the two agree on nothing.
-    assert.ok(
-        WORKER_SOURCE.includes(
-            "} else if (status === 'PASS' && data.expected && data.expected !== 'PASS') {"
-        ),
-        'the page still derives UNEXPECTED-PASS from an unexpected PASS'
-    );
-
-    // The page's rule, evaluated from its own source rather than restated.
-    const pageStatus = new Function(
-        'data',
-        `let status = data.status || 'UNKNOWN';
-         if (status === 'FAIL' && data.color === 'green') { status = 'EXPECTED-FAIL'; }
-         else if (status === 'PASS' && data.expected && data.expected !== 'PASS') {
-             status = 'UNEXPECTED-PASS';
-         }
-         return status;`
-    ) as (data: Record<string, unknown>) => string;
-
-    // And the CLI's, through its real parser, on the same three markers.
-    const cliStatus = (data: Record<string, unknown>): string => {
-        const profile = {
-            meta: { startTime: 0 },
-            threads: [
-                {
-                    stringArray: ['test'],
-                    markers: {
-                        length: 1,
-                        name: [0],
-                        data: [{ type: 'Test', test: 'a/b/test_x.js', ...data }],
-                        startTime: [1],
-                        endTime: [2],
-                    },
-                },
-            ],
-        };
-        const job = { jobName: 'test-linux/opt-xpcshell', taskId: 'T', retryId: 0 };
-        return parseTestMarkers(profile, job as TreeherderJob)[0]!.status;
-    };
+    // Each through its real parser, on the same one-marker profile.
+    const profileOf = (data: Record<string, unknown>): unknown =>
+        testMarkersProfile([{ test: 'a/b/test_x.js', ...data }]);
+    const pageStatus = (data: Record<string, unknown>): string =>
+        extractTestTimings(profileOf(data))[0]!.status;
+    const cliStatus = (data: Record<string, unknown>): string =>
+        parseTestMarkers(profileOf(data), XPCSHELL_JOB)[0]!.status;
 
     const cases: Record<string, unknown>[] = [
         { status: 'PASS', expected: 'FAIL' },
         { status: 'PASS', expected: 'TIMEOUT' },
-        { status: 'PASS', expected: 'PASS' },
+        // A pass the metadata lists as a known intermittent result.
+        { status: 'PASS', expected: 'FAIL', color: 'yellow' },
         { status: 'PASS' },
         { status: 'FAIL', color: 'green' },
         { status: 'FAIL' },
@@ -1299,35 +1334,263 @@ test('both sides turn an unexpected PASS into the same status', () => {
     for (const [index, data] of cases.entries()) {
         const label = JSON.stringify(data);
         assert.equal(cliStatus(data), expected[index], `CLI on ${label}`);
-        assert.equal(pageStatus({ status: 'PASS', ...data }), expected[index], `page on ${label}`);
+        assert.equal(pageStatus(data), expected[index], `page on ${label}`);
     }
 });
 
-// --- the manifest prefix: one rule for both, and for all three markers ------
+test('both sides name the execution mode and the reruns the same way', () => {
+    // A parallel phase from 5 to 100, and the reruns from 200 to 300.
+    const runs: [id: string, data: Record<string, unknown>, start: number, end: number][] = [
+        // Started a few milliseconds before the parallel phase.
+        ['a/test_early.js', { status: 'PASS' }, 0, 10],
+        ['a/test_pass.js', { status: 'PASS' }, 10, 20],
+        ['a/test_fail.js', { status: 'FAIL', color: 'orange' }, 20, 30],
+        ['a/test_timeout.js', { status: 'TIMEOUT' }, 30, 40],
+        ['a/test_crash.js', { status: 'CRASH' }, 40, 50],
+        ['a/test_skip.js', { status: 'SKIP', message: 'skip-if: debug' }, 50, 50],
+        ['a/test_known.js', { status: 'FAIL', color: 'green' }, 60, 70],
+        ['a/test_fixed.js', { status: 'PASS', expected: 'FAIL' }, 70, 80],
+        // Across the end of the parallel phase, then from the instant it ends.
+        ['a/test_across.js', { status: 'PASS' }, 95, 110],
+        ['a/test_after.js', { status: 'PASS' }, 100, 120],
+        // Up to the instant the reruns start, then inside them.
+        ['a/test_before.js', { status: 'PASS' }, 190, 200],
+        ['a/test_fail.js', { status: 'FAIL', color: 'orange' }, 210, 220],
+    ];
+    const metaStart = 5000;
+    const profile = {
+        meta: { startTime: metaStart },
+        threads: [
+            {
+                stringArray: ['test', 'phase'],
+                markers: {
+                    length: runs.length + 2,
+                    name: [1, 1, ...runs.map(() => 0)],
+                    data: [
+                        { type: 'Text', text: 'parallel' },
+                        { type: 'Text', text: 'retry' },
+                        ...runs.map(([id, data]) => testMarkerData({ type: 'Test', test: id, ...data })),
+                    ],
+                    startTime: [5, 200, ...runs.map(([, , start]) => start)],
+                    endTime: [100, 300, ...runs.map(([, , , end]) => end)],
+                },
+            },
+        ],
+    };
+    const page = extractTestTimings(profile).map((run) => [
+        run.path,
+        run.status,
+        run.isRetry === true,
+        run.timestamp - metaStart,
+        run.duration,
+    ]);
+    const cli = parseTestMarkers(profile, XPCSHELL_JOB).map((run) => [
+        run.path,
+        run.status,
+        run.isRerun,
+        run.start,
+        run.duration,
+    ]);
+    assert.deepEqual(
+        cli.map(([path, status, isRerun]) => [path, status, isRerun]),
+        [
+            ['a/test_early.js', 'PASS-PARALLEL', false],
+            ['a/test_pass.js', 'PASS-PARALLEL', false],
+            ['a/test_fail.js', 'FAIL-PARALLEL', false],
+            ['a/test_timeout.js', 'TIMEOUT-PARALLEL', false],
+            // A crash does not say which phase it was in.
+            ['a/test_crash.js', 'CRASH', false],
+            ['a/test_skip.js', 'SKIP', false],
+            ['a/test_known.js', 'EXPECTED-FAIL', false],
+            ['a/test_fixed.js', 'UNEXPECTED-PASS', false],
+            ['a/test_across.js', 'PASS-PARALLEL', false],
+            ['a/test_after.js', 'PASS-SEQUENTIAL', false],
+            ['a/test_before.js', 'PASS-SEQUENTIAL', false],
+            ['a/test_fail.js', 'FAIL-SEQUENTIAL', true],
+        ]
+    );
+    assert.deepEqual(page, cli, 'the worker reads the same runs');
+});
 
-/**
- * The worker's whole `extractTestTimings`, lifted out of the template literal.
- *
- * `workerNormalizeMessage` above lifts one function; this lifts the parser, so a
- * page-side path assertion is made against the code the page actually ships
- * rather than against a restatement of it. `self.onmessage` is cut because it
- * references a worker global.
- */
-function workerExtractTestTimings(): (profile: unknown) => {
-    path: string;
-    status: string;
-}[] {
-    const start = WORKER_SOURCE.indexOf('const WORKER_CODE = String.raw`');
-    assert.ok(start > 0, 'the worker source is still a String.raw template');
-    const bodyStart = WORKER_SOURCE.indexOf('`', start) + 1;
-    const bodyEnd = WORKER_SOURCE.indexOf('\n`;', bodyStart);
-    assert.ok(bodyEnd > bodyStart);
-    const body = WORKER_SOURCE.slice(bodyStart, bodyEnd).replace(/self\.onmessage[\s\S]*$/, '');
-    return new Function(`${body}; return extractTestTimings;`)() as (profile: unknown) => {
-        path: string;
-        status: string;
-    }[];
-}
+// --- one status rule, read by both sides -------------------------------------
+
+test('both sides read every run the same way: paths, statuses, messages and lines', () => {
+    const { profile, runs } = scenariosProfile();
+    const recorded = runs.filter((run) => run.status !== null);
+    assert.ok(recorded.length < runs.length, 'a run that is not recorded is among the scenarios');
+    assert.ok(runs.length > RUN_STATUS_SCENARIOS.length, 'and so is a test that ran more than once');
+
+    const page = extractTestTimings(profile);
+    const cli = parseTestMarkers(profile, { jobName: 'test-linux2404-64/opt-web-platform-tests-1', taskId: 'T', retryId: 0 });
+    assert.equal(cli.length, recorded.length, 'one row per recorded run, and no log line among them');
+    assert.equal(page.length, recorded.length);
+
+    recorded.forEach((run, index) => {
+        // A line that says nothing is a row on neither side.
+        const lines = (run.lines ?? []).filter((text) => text !== null);
+        const expected = {
+            path: run.path,
+            status: run.status,
+            message: run.message,
+            start: run.start,
+            duration: run.end - run.start,
+            isRerun: run.isRerun,
+            lines,
+        };
+        const fromPage = page[index]!;
+        const fromCli = cli[index]!;
+        assert.deepEqual(
+            {
+                path: fromPage.path,
+                status: fromPage.status,
+                message: fromPage.message ?? null,
+                start: fromPage.timestamp,
+                duration: fromPage.duration,
+                isRerun: fromPage.isRetry === true,
+                lines: fromPage.allMessages.map((entry) => entry.message),
+            },
+            expected,
+            `page: ${run.label}`
+        );
+        assert.deepEqual(
+            {
+                path: fromCli.path,
+                status: fromCli.status,
+                message: fromCli.message,
+                start: fromCli.start,
+                duration: fromCli.duration,
+                isRerun: fromCli.isRerun,
+                lines: fromCli.details.map((detail) => detail.message),
+            },
+            expected,
+            `CLI: ${run.label}`
+        );
+        // The CLI drops a repeated message; none repeats within a run here.
+        assert.deepEqual(fromCli.messages, lines, `messages: ${run.label}`);
+        assert.deepEqual(
+            fromPage.allMessages.map((entry) => entry.status),
+            fromCli.details.map((detail) => detail.status),
+            `line statuses: ${run.label}`
+        );
+    });
+    assert.deepEqual(
+        cli.filter((run) => /-(PARALLEL|SEQUENTIAL)$/.test(run.status)),
+        [],
+        'no parallel phase in the profile, so no status names one'
+    );
+});
+
+test('a wpt test that ran twice keeps the subtests of each run apart, on both sides', () => {
+    // An unexpected subtest failure in the first run, none in the second.
+    const id = '/dom/twice.html';
+    const profile = {
+        meta: { startTime: 0 },
+        threads: [
+            {
+                stringArray: ['test', 'FAIL'],
+                markers: {
+                    length: 3,
+                    name: [1, 0, 0],
+                    data: [
+                        { type: 'TestStatus', test: id, subtest: 's1', color: 'orange', message: 'assert_true' },
+                        { type: 'Test', test: id, status: 'OK', color: 'orange', unexpected_subtests: 1 },
+                        { type: 'Test', test: id, status: 'OK', color: 'green' },
+                    ],
+                    startTime: [5, 0, 20],
+                    endTime: [5, 10, 30],
+                },
+            },
+        ],
+    };
+    const page = extractTestTimings(profile);
+    const cli = parseTestMarkers(profile, { jobName: 'x-web-platform-tests-1', taskId: 'T', retryId: 0 });
+    const expected = [
+        ['FAIL', 'assert_true'],
+        ['PASS', null],
+    ];
+    assert.deepEqual(
+        page.map((run) => [run.status, run.message ?? null]),
+        expected
+    );
+    assert.deepEqual(
+        cli.map((run) => [run.status, run.message]),
+        expected
+    );
+});
+
+test('a wpt crash no test claimed keeps a repository path on both sides', () => {
+    // A crash against a wpt test that had already reported OK.
+    const id = '/webaudio/the-audio-api/the-pannernode-interface/distance-inverse.html';
+    const profile = {
+        meta: { startTime: 0 },
+        threads: [
+            {
+                stringArray: ['test', 'Crash'],
+                markers: {
+                    length: 2,
+                    name: [0, 1],
+                    data: [
+                        { type: 'Test', test: id, status: 'OK', color: 'green' },
+                        { type: 'Crash', test: id, signature: 'sig', minidump: null },
+                    ],
+                    startTime: [0, 50],
+                    endTime: [10, 50],
+                },
+            },
+        ],
+    };
+    const expected = `testing/web-platform/tests${id}`;
+    const page = extractTestTimings(profile);
+    const cli = parseTestMarkers(profile, { jobName: 'x-web-platform-tests-1', taskId: 'T', retryId: 0 });
+    assert.deepEqual(
+        page.map((run) => [run.path, run.status]),
+        [
+            [expected, 'PASS'],
+            [expected, 'CRASH'],
+        ]
+    );
+    assert.deepEqual(
+        cli.map((run) => [run.path, run.status]),
+        page.map((run) => [run.path, run.status])
+    );
+});
+
+test('a crash its metadata expects is no failure row on either side', () => {
+    const id = '/preload/preload-imagesrcset-selection.html';
+    const profile = {
+        meta: { startTime: 0 },
+        threads: [
+            {
+                stringArray: ['test', 'Crash'],
+                markers: {
+                    length: 2,
+                    name: [0, 1],
+                    data: [
+                        { type: 'Test', test: id, status: 'CRASH', color: 'red' },
+                        { type: 'Crash', test: id, signature: '@ mozilla::PreloadService::PreloadOrCoalesce', minidump: 'm.dmp' },
+                    ],
+                    startTime: [0, 90],
+                    endTime: [100, 90],
+                },
+            },
+        ],
+    };
+    const expected = [[`testing/web-platform/tests${id}`, 'EXPECTED-FAIL', null]];
+    const page = extractTestTimings(profile);
+    const cli = parseTestMarkers(profile, { jobName: 'x-web-platform-tests-1', taskId: 'T', retryId: 0 });
+    assert.deepEqual(
+        page.map((run) => [run.path, run.status, run.message ?? null]),
+        expected
+    );
+    assert.deepEqual(
+        cli.map((run) => [run.path, run.status, run.message]),
+        expected
+    );
+    assert.equal(page[0]!.crashSignature, undefined);
+    assert.equal(cli[0]!.minidump, null);
+});
+
+// --- the manifest prefix: one rule for both, and for all three markers ------
 
 /**
  * A job whose only failure is a crash recorded against a prefixed test id.
@@ -1356,7 +1619,7 @@ function prefixedCrashProfile(): unknown {
                         { type: 'Crash', test: id, signature: 'sig-claimed', minidump: null },
                         // Outside it: this is the one that became a synthetic entry.
                         { type: 'Crash', test: id, signature: 'sig-unclaimed', minidump: null },
-                        { type: 'Test', test: id, status: 'CRASH' },
+                        testMarkerData({ type: 'Test', test: id, status: 'CRASH' }),
                     ],
                     startTime: [10, 100, 10],
                     endTime: [10, 100, 20],
@@ -1391,7 +1654,7 @@ test('a prefixed crash id yields the same bare path on both sides', () => {
         'toolkit/components/extensions/test/xpcshell/test_ext_background_early_shutdown.js';
     const profile = prefixedCrashProfile();
 
-    const pagePaths = workerExtractTestTimings()(profile).map((timing) => timing.path);
+    const pagePaths = extractTestTimings(profile).map((timing) => timing.path);
     const cliPaths = parseTestMarkers(profile, {
         jobName: 'test-linux2404-64-ccov/opt-xpcshell',
         taskId: 'T',
@@ -1409,11 +1672,10 @@ test('no emitted path carries a manifest prefix, on either side', () => {
     // The fixture push first: mochitest, so no path in it has a prefix, and the
     // assertion is that neither parser invents one. Then the synthetic prefixed
     // profile, which is where the two used to disagree.
-    const pageExtract = workerExtractTestTimings();
     for (const [key, timings] of timingsByRun(PUSH)) {
         const job = { jobName: key.split('|')[0]!, taskId: 'T', retryId: 0 } as TreeherderJob;
         const profile = synthProfile(timings);
-        for (const timing of pageExtract(profile)) {
+        for (const timing of extractTestTimings(profile)) {
             assert.ok(!timing.path.includes(':'), `page emitted ${timing.path}`);
         }
         for (const timing of parseTestMarkers(profile, job)) {
@@ -1439,7 +1701,7 @@ test('no emitted path carries a manifest prefix, on either side', () => {
     );
     assert.equal(cliTotal, 178, 'every fixture timing but the two manifests survives');
 
-    for (const timing of pageExtract(prefixedCrashProfile())) {
+    for (const timing of extractTestTimings(prefixedCrashProfile())) {
         assert.ok(!timing.path.includes(':'), `page emitted ${timing.path}`);
     }
 });
@@ -1642,16 +1904,14 @@ test('the +N more count matches the messages that exist, crashes included', asyn
 /**
  * A failure line's stack, the same text on both sides.
  *
- * `lib/model/test-markers.ts` resolves a `TestStatus` marker's stack for
- * `task.html` with a port of the worker's `resolveStack`; the worker is a code
- * string that cannot import, so the two copies are pinned here instead. The
- * profile is `task.html`'s fixture: one leak with a two-frame stack whose inner
- * frame has a file and a line, and a retry of it with none.
+ * `resolveStack` of `lib/model/test-markers.ts` gives a `TestStatus` marker's
+ * stack to `task.html`, and to `try.html` through its worker. The profile is
+ * `task.html`'s fixture: one leak with a two-frame stack whose inner frame has
+ * a file and a line, and a retry of it with none.
  */
 test('a failure line carries the same stack on both sides', () => {
-    type PageTiming = { path: string; allMessages: { message: string; stack?: string }[] };
     const profile = sampleProfile();
-    const page = (workerExtractTestTimings()(profile) as unknown as PageTiming[])
+    const page = extractTestTimings(profile)
         .filter((timing) => timing.path === 'a/browser_twice.js')
         .flatMap((timing) => timing.allMessages)
         .filter((entry) => !entry.message.includes('profile uploaded in'))

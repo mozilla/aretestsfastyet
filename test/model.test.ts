@@ -31,6 +31,18 @@ import {
     passRateNumerator,
     splitExecutionMode,
 } from '../lib/model/status.ts';
+import { HARNESSES, HARNESS_LABELS, detectHarness, harnessesForPathFilter, isHarness } from '../lib/model/harness.ts';
+import { isTestFilePath, markerTestPath, normalizeTestPath } from '../lib/model/test-path.ts';
+import {
+    isWptTestPath,
+    splitTestPath,
+    stripWptVariant,
+    wptRepoPath,
+    wptSourceFile,
+} from '../lib/model/wpt-path.ts';
+import { indexRuns, runOutcome, statusLineText } from '../lib/model/run-status.ts';
+import type { ProfileThread } from '../lib/model/test-markers.ts';
+import { RUN_STATUS_SCENARIOS, scenariosProfile } from './run-status-scenarios.ts';
 import {
     countRerunsByTask,
     executionModeOf,
@@ -88,6 +100,8 @@ test('every observed status classifies to exactly one kind and mode', () => {
         CRASH: ['crash', null],
         SKIP: ['skip', null],
         'EXPECTED-FAIL': ['expected-fail', null],
+        // Only in the wpt files.
+        'UNEXPECTED-PASS': ['fail', null],
     };
     assert.deepEqual(OBSERVED_STATUSES.slice().sort(), Object.keys(expected).sort());
     for (const [status, [kind, mode]] of Object.entries(expected)) {
@@ -157,6 +171,17 @@ test('EXPECTED-FAIL is neither a pass nor a failure', () => {
     // "did CI behave as expected" rate.
     assert.equal(countsAsRun('expected-fail'), true);
     assert.equal(passRateNumerator('expected-fail'), true);
+});
+
+test('UNEXPECTED-PASS is a failure, not an unknown and not a pass', () => {
+    const { kind, raw } = classifyStatus('UNEXPECTED-PASS');
+    assert.equal(kind, 'fail');
+    assert.equal(isFailureLike(kind), true);
+    assert.equal(isPass(kind), false);
+    assert.equal(passRateNumerator(kind), false);
+    assert.equal(countsAsRun(kind), true);
+    // `raw` still tells it from a FAIL.
+    assert.equal(raw, 'UNEXPECTED-PASS');
 });
 
 test('skips are excluded from a pass rate’s denominator', () => {
@@ -742,4 +767,329 @@ test('the two formatters disagree on purpose, and the disagreement is the reason
 
     assert.equal(formatDurationMs(86_400_000), '1d');
     assert.equal(formatDurationPadded(86_400_000), '24h 00m');
+});
+
+// --- web-platform-tests ---------------------------------------------------
+
+test('a wpt id becomes the repository path the files use, with its variant', () => {
+    // As `normalizeWptTestId` in the generator's `profile-worker.js`.
+    assert.equal(
+        wptRepoPath('/dom/nodes/Node-cloneNode.html'),
+        'testing/web-platform/tests/dom/nodes/Node-cloneNode.html'
+    );
+    assert.equal(
+        wptRepoPath('/_mozilla/dom/foo.html'),
+        'testing/web-platform/mozilla/tests/dom/foo.html'
+    );
+    // The variant is part of the path, slashes included.
+    assert.equal(
+        wptRepoPath('/close-watcher/basic.html?dialog'),
+        'testing/web-platform/tests/close-watcher/basic.html?dialog'
+    );
+    assert.equal(
+        wptRepoPath('/fetch/a.html?url=/common/b.html#frag'),
+        'testing/web-platform/tests/fetch/a.html?url=/common/b.html#frag'
+    );
+    assert.equal(wptRepoPath('dom/base/test/test_foo.html'), null);
+    assert.equal(wptRepoPath('xpcshell.toml:netwerk/test/unit/test_a.js'), null);
+});
+
+test('the source file of a wpt test is its script when it is generated from one', () => {
+    const root = 'testing/web-platform/tests';
+    const cases: [string, string][] = [
+        ['dom/a.html', 'dom/a.html'],
+        ['dom/a.html?x=/y/z.html', 'dom/a.html'],
+        ['dom/a.html#frag', 'dom/a.html'],
+        ['fetch/a.any.html', 'fetch/a.any.js'],
+        ['fetch/a.any.worker.html?q', 'fetch/a.any.js'],
+        ['fetch/a.any.sharedworker.html', 'fetch/a.any.js'],
+        ['fetch/a.any.serviceworker.html', 'fetch/a.any.js'],
+        ['fetch/a.any.worker-module.html', 'fetch/a.any.js'],
+        ['fetch/a.https.any.shadowrealm-in-audioworklet.html', 'fetch/a.https.any.js'],
+        ['dom/a.window.html', 'dom/a.window.js'],
+        ['workers/a.worker.html', 'workers/a.worker.js'],
+        ['web-extensions/a.extension.html', 'web-extensions/a.extension.js'],
+        // Not generated from a script.
+        ['dom/company.html', 'dom/company.html'],
+        ['dom/window.html', 'dom/window.html'],
+        ['webdriver/tests/classic/get_title/get.py', 'webdriver/tests/classic/get_title/get.py'],
+        ['svg/a.svg', 'svg/a.svg'],
+    ];
+    for (const [test, source] of cases) {
+        assert.equal(wptSourceFile(`${root}/${test}`), `${root}/${source}`, test);
+    }
+    assert.equal(stripWptVariant('a/b.html?c#d'), 'a/b.html');
+    assert.equal(stripWptVariant('a/b.html'), 'a/b.html');
+});
+
+test('a wpt path splits into directory and name before its variant', () => {
+    const root = 'testing/web-platform/tests';
+    // [path, directory, name]
+    const cases: [string, string, string][] = [
+        [`${root}/dom/a.html`, `${root}/dom`, 'a.html'],
+        [`${root}/close-watcher/basic.html?dialog`, `${root}/close-watcher`, 'basic.html?dialog'],
+        [`${root}/x/foo.html?url=/common/bar.html`, `${root}/x`, 'foo.html?url=/common/bar.html'],
+        [`${root}/x/foo.html#/a/b`, `${root}/x`, 'foo.html#/a/b'],
+        [`${root}/x/foo.html?a=1&b=/c/#d/e`, `${root}/x`, 'foo.html?a=1&b=/c/#d/e'],
+        [
+            'testing/web-platform/mozilla/tests/dom/a.html?x=/y',
+            'testing/web-platform/mozilla/tests/dom',
+            'a.html?x=/y',
+        ],
+        // The other harnesses have no variant: the last `/` is the split.
+        ['dom/base/test/test_foo.html', 'dom/base/test', 'test_foo.html'],
+        ['dom/base/odd?dir/test_foo.js', 'dom/base/odd?dir', 'test_foo.js'],
+        ['test_foo.js', '', 'test_foo.js'],
+    ];
+    for (const [path, directory, name] of cases) {
+        assert.deepEqual(splitTestPath(path), { directory, name }, path);
+        assert.equal(directory === '' ? name : `${directory}/${name}`, path);
+    }
+});
+
+test('a wpt path is a test by having an extension, whichever it is', () => {
+    const root = 'testing/web-platform/tests';
+    for (const test of ['dom/a.html', 'dom/a.htm', 'svg/a.svg', 'x/a.py', 'x/a.xht', 'x/a.html?v=1', 'x/a.html?u=/b/']) {
+        assert.equal(isWptTestPath(`${root}/${test}`), true, test);
+        assert.equal(isTestFilePath(`${root}/${test}`), true, test);
+    }
+    for (const directory of ['dom', 'dom/nodes', 'css/css-values-4', '']) {
+        assert.equal(isWptTestPath(`${root}/${directory}`), false, directory);
+        assert.equal(isTestFilePath(`${root}/${directory}`), false, directory);
+    }
+    // Outside the wpt tree, an `.svg` or a `.py` is not a test.
+    assert.equal(isWptTestPath('dom/base/test/test_foo.html'), false);
+    assert.equal(isTestFilePath('dom/base/test/test_foo.html'), true);
+    assert.equal(isTestFilePath('dom/base/test/test_foo.xml'), true);
+    assert.equal(isTestFilePath('layout/reftests/a.svg'), false);
+    assert.equal(isTestFilePath('testing/mozbase/a.py'), false);
+});
+
+test('normalizeTestPath takes a wpt marker id to the path of the files', () => {
+    assert.equal(
+        normalizeTestPath('/dom/nodes/Node-cloneNode.html?a'),
+        'testing/web-platform/tests/dom/nodes/Node-cloneNode.html?a'
+    );
+    assert.equal(
+        normalizeTestPath('/_mozilla/x/y.py'),
+        'testing/web-platform/mozilla/tests/x/y.py'
+    );
+    // A wpt "group" marker names a directory.
+    assert.equal(normalizeTestPath('/css/css-sizing'), null);
+    assert.equal(
+        normalizeTestPath('xpcshell.toml:netwerk/test/unit/test_a.js'),
+        'netwerk/test/unit/test_a.js'
+    );
+    assert.equal(normalizeTestPath('browser/base/content/test/browser.toml'), null);
+});
+
+test('the id of a run is the path of a file whatever its extension, where an id of unknown kind needs the extension of a test', () => {
+    const wpt = 'testing/web-platform/tests';
+    const pseudo = '/css/css-view-transitions/web-animations-api-parse-pseudo-argument.html?first-pseudo=::view-transition-group(first)';
+    const cases: [id: string, asRun: string | null, asUnknown: string | null][] = [
+        ['xpcshell.toml:netwerk/test/unit/test_a.js', 'netwerk/test/unit/test_a.js', 'netwerk/test/unit/test_a.js'],
+        ['/dom/a.html?b', `${wpt}/dom/a.html?b`, `${wpt}/dom/a.html?b`],
+        ['dom/base/test/test_a.xml', 'dom/base/test/test_a.xml', 'dom/base/test/test_a.xml'],
+        ['layout/reftests/a.svg', 'layout/reftests/a.svg', null],
+        ['/webdriver/tests/classic/get_title/get.py', `${wpt}/webdriver/tests/classic/get_title/get.py`, `${wpt}/webdriver/tests/classic/get_title/get.py`],
+        // A variant can hold a `/` or `::`.
+        ['/x/foo.html?url=/common/bar.html', `${wpt}/x/foo.html?url=/common/bar.html`, `${wpt}/x/foo.html?url=/common/bar.html`],
+        [pseudo, `${wpt}${pseudo}`, `${wpt}${pseudo}`],
+        // A manifest is a file too, as the generator reads the id of a run.
+        ['browser/base/content/test/browser.toml', 'browser/base/content/test/browser.toml', null],
+        // The name of a selftest function.
+        ['testAddTaskSkip', null, null],
+        ['xpcshell.toml:testAddTaskSkip', null, null],
+        ['test_a.js', null, 'test_a.js'],
+        ['', null, null],
+        // A directory, whatever follows it.
+        ['dom/base/test', null, null],
+        ['/css/css-sizing', null, null],
+        ['/css/css-sizing?next=/css/a.html', null, null],
+        // A pytest test is not the file it is in, whatever its parameter looks like.
+        ['testing/mochitest/tests/python/test_mochitest_integration.py::test_output_pass[plain-selftest]', null, null],
+        ['testing/mochitest/tests/python/test_x.py::test_y[a/b.html]', null, null],
+    ];
+    for (const [id, asRun, asUnknown] of cases) {
+        assert.equal(markerTestPath(id), asRun, id);
+        assert.equal(normalizeTestPath(id), asUnknown, id);
+    }
+    assert.equal(markerTestPath(undefined), null);
+    assert.equal(markerTestPath(null), null);
+});
+
+test('wpt is the third harness, and the wpt tree decides before the filename', () => {
+    assert.deepEqual([...HARNESSES], ['xpcshell', 'mochitest', 'wpt']);
+    assert.deepEqual(HARNESSES.map((harness) => HARNESS_LABELS[harness]), ['XPCShell', 'Mochitest', 'WPT']);
+    assert.equal(isHarness('wpt'), true);
+    assert.equal(isHarness('reftest'), false);
+    // `.html` is mochitest and `.js` is xpcshell everywhere but here.
+    assert.equal(detectHarness('testing/web-platform/tests/dom/a.html'), 'wpt');
+    assert.equal(detectHarness('testing/web-platform/tests/fetch/a.any.js'), 'wpt');
+    assert.equal(detectHarness('testing/web-platform/mozilla/tests/dom/browser_a.js'), 'wpt');
+    assert.equal(detectHarness('/dom/a.html'), 'wpt');
+    assert.equal(detectHarness('testing/web-platform'), 'xpcshell');
+    assert.equal(detectHarness('dom/a.html'), 'mochitest');
+    assert.equal(detectHarness('dom/a.xml'), 'mochitest');
+});
+
+test('a path filter in the wpt tree reads the wpt files, and only a directory above it adds them', () => {
+    const wpt = { required: 'wpt', speculative: [] };
+    assert.deepEqual(harnessesForPathFilter('testing/web-platform/tests/dom', undefined), wpt);
+    assert.deepEqual(harnessesForPathFilter('testing/web-platform/tests/dom/a.html', undefined), wpt);
+    assert.deepEqual(harnessesForPathFilter('testing/web-platform/', undefined), wpt);
+    // `testing/` holds tests of all three; `dom/` cannot hold a wpt one.
+    for (const above of ['testing', 'testing/', 'testing/web-platform']) {
+        assert.deepEqual(
+            harnessesForPathFilter(above, undefined),
+            { required: 'xpcshell', speculative: ['mochitest', 'wpt'] },
+            above
+        );
+    }
+    assert.deepEqual(harnessesForPathFilter('dom', undefined), {
+        required: 'xpcshell',
+        speculative: ['mochitest'],
+    });
+    assert.deepEqual(harnessesForPathFilter('testing/xpcshell', undefined), {
+        required: 'xpcshell',
+        speculative: ['mochitest'],
+    });
+    assert.deepEqual(harnessesForPathFilter('testing/web-platform/tests/dom', 'mochitest'), {
+        required: 'mochitest',
+        speculative: [],
+    });
+});
+
+/** The first thread of a profile of `TestStatus` and `Test` markers, in that order. */
+function statusLinesThread(
+    lines: { name: string; at: number; data: Record<string, unknown> }[],
+    tests: { start: number; end: number; data: Record<string, unknown> }[]
+): ProfileThread {
+    const stringArray = ['test', ...new Set(lines.map((line) => line.name))];
+    return {
+        stringArray,
+        markers: {
+            length: lines.length + tests.length,
+            name: [...lines.map((line) => stringArray.indexOf(line.name)), ...tests.map(() => 0)],
+            data: [
+                ...lines.map((line) => ({ type: 'TestStatus', test: 'a/test_x.js', ...line.data })),
+                ...tests.map((run) => ({ type: 'Test', test: 'a/test_x.js', ...run.data })),
+            ],
+            startTime: [...lines.map((line) => line.at), ...tests.map((run) => run.start)],
+            endTime: [...lines.map((line) => line.at), ...tests.map((run) => run.end)],
+        },
+    };
+}
+
+test('a run gets the status the generator gives it, scenario by scenario', () => {
+    const { profile, runs } = scenariosProfile();
+    const index = indexRuns((profile as { threads: ProfileThread[] }).threads[0]!);
+    assert.ok(runs.length > RUN_STATUS_SCENARIOS.length, 'some scenarios have more than one run');
+    for (const run of runs) {
+        const outcome = runOutcome(index, run.marker);
+        if (run.status === null) {
+            assert.equal(outcome, null, run.label);
+            continue;
+        }
+        assert.deepEqual(
+            outcome === null
+                ? null
+                : {
+                      status: outcome.status,
+                      message: outcome.message,
+                      lines: outcome.lines.map(statusLineText),
+                      isRetried: outcome.isRetried,
+                      isRerun: outcome.isRerun,
+                  },
+            {
+                status: run.status,
+                message: run.message,
+                lines: run.lines,
+                isRetried: run.isRetried,
+                isRerun: run.isRerun,
+            },
+            run.label
+        );
+    }
+});
+
+test('a status line counts by its name or its colour, never by its status alone', () => {
+    // Each line in a run of its own, which passed: what the run becomes says how the line counted.
+    const lineCounts = (name: string, data: Record<string, unknown>): string | null => {
+        const thread = statusLinesThread(
+            [{ name, at: 5, data: { subtest: 's', ...data } }],
+            [{ start: 0, end: 9, data: { status: 'OK' } }]
+        );
+        const outcome = runOutcome(indexRuns(thread), 1)!;
+        return outcome.lines.length === 0 ? null : outcome.status;
+    };
+    assert.equal(lineCounts('PASS', { color: 'green' }), null);
+    assert.equal(lineCounts('KNOWN-FAIL', { color: 'yellow' }), null);
+    assert.equal(lineCounts('KNOWN-NOTRUN', { color: 'yellow' }), null);
+    assert.equal(lineCounts('KNOWN-INTERMITTENT-PASS', { color: 'yellow' }), null);
+    // A known intermittent failure is yellow too, and is a failure when a pass is expected.
+    assert.equal(lineCounts('KNOWN-INTERMITTENT-FAIL', { color: 'yellow', expected: 'PASS' }), 'FAIL');
+    assert.equal(lineCounts('KNOWN-INTERMITTENT-TIMEOUT', { color: 'yellow', expected: 'PASS' }), 'FAIL');
+    assert.equal(lineCounts('KNOWN-INTERMITTENT-NOTRUN', { color: 'yellow', expected: 'TIMEOUT' }), null);
+    assert.equal(lineCounts('KNOWN-INTERMITTENT-PASS', { color: 'yellow', expected: 'FAIL' }), null);
+    assert.equal(lineCounts('KNOWN-INTERMITTENT-PASS', { color: 'yellow', expected: 'PASS' }), null);
+    // Older markers do not say what was expected.
+    assert.equal(lineCounts('KNOWN-INTERMITTENT-FAIL', { color: 'yellow' }), null);
+    // Anything else unexpected is orange.
+    assert.equal(lineCounts('FAIL', { color: 'orange' }), 'FAIL');
+    assert.equal(lineCounts('NOTRUN', { color: 'orange' }), 'FAIL');
+    assert.equal(lineCounts('UNEXPECTED-PASS', { color: 'orange' }), 'UNEXPECTED-PASS');
+    assert.equal(lineCounts('FAIL', {}), null);
+    // `ERROR` is red whether expected or not: it is kept for its message and decides nothing.
+    assert.equal(lineCounts('ERROR', { color: 'red' }), 'PASS');
+    assert.equal(lineCounts('INFO', { color: 'red' }), null);
+});
+
+test('a status line says its message, or the subtest it is the result of', () => {
+    const thread = statusLinesThread(
+        [
+            { name: 'FAIL', at: 1, data: { color: 'orange', subtest: 'a subtest', message: 'assert_true\r\nat task_12' } },
+            { name: 'NOTRUN', at: 2, data: { color: 'orange', subtest: 'a subtest' } },
+            { name: 'FAIL', at: 3, data: { color: 'orange' } },
+        ],
+        [{ start: 0, end: 9, data: { status: 'OK', color: 'orange', unexpected_subtests: 3 } }]
+    );
+    const outcome = runOutcome(indexRuns(thread), 3)!;
+    // Normalized as every message is. The line that says nothing is still a failure.
+    assert.deepEqual(outcome.lines.map(statusLineText), ['assert_true\nat task_id', 'a subtest', null]);
+    assert.equal(outcome.status, 'FAIL');
+    assert.equal(outcome.message, 'assert_true\nat task_id');
+});
+
+test('a status line belongs to one run: the first, by start time, that was under way, else the last that had ended', () => {
+    const line = (at: number, message: string): { name: string; at: number; data: Record<string, unknown> } => ({
+        name: 'FAIL',
+        at,
+        data: { color: 'orange', message },
+    });
+    // Neither the runs nor the lines are in time order in the marker table, and
+    // two of the runs share an instant.
+    const thread = statusLinesThread(
+        [
+            line(25, 'in the last run'),
+            line(10, 'on the boundary'),
+            line(17, 'later in the second run'),
+            line(15, 'in the second run'),
+            line(40, 'after the last run'),
+            line(21, 'after the second run'),
+            line(-1, 'before the first run'),
+        ],
+        [
+            { start: 22, end: 30, data: { status: 'PASS' } },
+            { start: 10, end: 20, data: { status: 'PASS' } },
+            { start: 0, end: 10, data: { status: 'PASS' } },
+        ]
+    );
+    const index = indexRuns(thread);
+    const linesOf = (marker: number): (string | null)[] => runOutcome(index, marker)!.lines.map(statusLineText);
+    // The line before the first run is in none of them.
+    assert.deepEqual(linesOf(9), ['on the boundary']);
+    assert.deepEqual(linesOf(8), ['in the second run', 'later in the second run', 'after the second run']);
+    assert.equal(runOutcome(index, 8)!.message, 'in the second run');
+    assert.deepEqual(linesOf(7), ['in the last run', 'after the last run']);
 });

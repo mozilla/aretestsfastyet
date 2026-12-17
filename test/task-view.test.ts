@@ -42,6 +42,7 @@ import {
     taskPageSearch,
     testRows,
 } from '../site/task-view.ts';
+import { testMarkerData } from './profile-markers.ts';
 import { sampleProfile } from './task-fixture.ts';
 
 const TASK = 'K-PZiLvGQTWmnPPGkwMbpQ';
@@ -232,12 +233,19 @@ test('tests are grouped under the manifest summary.jsonl names, or their directo
         '{"action": "test_start", "test": "a/browser_slow.js", "group": "a/browser.toml"}',
         '{"action": "test_start", "test": "b.toml:a/browser_fail.js", "group": "a/b.toml"}',
         '{"action": "test_end", "test": "a/browser_crash.js", "group": "a/other.toml"}',
+        // A test whatever its extension, as its row is; a name with no path, a
+        // directory and a pytest test are none.
+        '{"action": "test_start", "test": "c/test_shape.svg", "group": "c/mochitest.toml"}',
+        '{"action": "test_start", "test": "testAddTaskSkip", "group": "c/xpcshell.toml"}',
+        '{"action": "test_start", "test": "/css/css-sizing", "group": "/css/css-sizing"}',
+        '{"action": "test_start", "test": "c/test_x.py::test_y[a/b.html]", "group": "c/python.toml"}',
         'not json',
     ].join('\n');
     const manifests = manifestsFromSummary(summary);
     assert.deepEqual([...manifests], [
         ['a/browser_slow.js', 'a/browser.toml'],
         ['a/browser_fail.js', 'a/b.toml'],
+        ['c/test_shape.svg', 'c/mochitest.toml'],
     ]);
     const groups = manifestGroups(testRows(parsed().timings), manifests);
     assert.deepEqual(
@@ -293,6 +301,11 @@ test('the flakiness worker is asked about each failure on this job’s chunk-str
     ]);
     assert.deepEqual(splitPath('a/b/browser_c.js'), { directory: 'a/b/', name: 'browser_c.js' });
     assert.deepEqual(splitPath('top.js'), { directory: '', name: 'top.js' });
+    // A wpt variant can contain slashes, and stays in the name.
+    assert.deepEqual(splitPath('testing/web-platform/tests/fetch/a.html?url=/common/b.html'), {
+        directory: 'testing/web-platform/tests/fetch/',
+        name: 'a.html?url=/common/b.html',
+    });
 });
 
 test('a crash against a manifest is listed on its own, with its dump', () => {
@@ -458,14 +471,14 @@ test('artifacts list logs first, with the viewer each one opens in', () => {
     assert.match(rows[3]!.viewer!.url, /profileName=test-linux%2Fopt-mochitest-1%20\(/);
 });
 
-test('a retry that ends OK is counted and sectioned the same way', () => {
-    // The sentence counted a retry ending `OK` as a pass while the sections,
-    // reading `passedOnRerun`, filed the test as permanent. Both now read
-    // `isRetryRescue`, which only a `PASS` satisfies.
+test('a retry that ends EXPECTED-FAIL is counted and sectioned the same way', () => {
+    // The sentence counted a retry ending `EXPECTED-FAIL` as a pass while the
+    // sections, reading `passedOnRerun`, filed the test as permanent. Both now
+    // read `isRetryRescue`, which only a `PASS` satisfies.
     const markers = [
         { data: { type: 'Text', text: 'retry' }, start: 100, end: 200 },
         { data: { type: 'Test', test: 'a/browser_ok.js', status: 'FAIL' }, start: 0, end: 10 },
-        { data: { type: 'Test', test: 'a/browser_ok.js', status: 'OK' }, start: 110, end: 120 },
+        { data: { type: 'Test', test: 'a/browser_ok.js', status: 'FAIL', color: 'green' }, start: 110, end: 120 },
     ];
     const profile = {
         meta: { startTime: 0 },
@@ -475,7 +488,7 @@ test('a retry that ends OK is counted and sectioned the same way', () => {
                 markers: {
                     length: markers.length,
                     name: markers.map((m) => (m.data.type === 'Test' ? 0 : 1)),
-                    data: markers.map((m) => m.data),
+                    data: markers.map((m) => testMarkerData(m.data)),
                     startTime: markers.map((m) => m.start),
                     endTime: markers.map((m) => m.end),
                 },

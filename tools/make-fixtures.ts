@@ -18,9 +18,13 @@
  * Saturday file is not representative of the shapes that appear under load.
  *
  * Usage: node tools/make-fixtures.js [--date YYYY-MM-DD]
+ *        node tools/make-fixtures.js --wpt-from <directory>
+ *
+ * `--wpt-from` writes the wpt fixtures alone, from a directory of files the
+ * generator wrote: the wpt files are not published yet.
  */
 
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
 import {
@@ -46,6 +50,8 @@ const TESTS_PER_STATUS = 2;
 const MARKER_GROUPS = 60;
 const MANIFEST_RUNS = 200;
 const RESOURCE_JOBS = 30;
+/** The bucket the wpt fixture is cut from. */
+const WPT_BUCKET = '00';
 
 function indexUrl(indexName: string, filename: string): string {
     return `${CI_INDEX}/gecko.v2.mozilla-central.latest.source.test-info-${indexName}/artifacts/public/${filename}`;
@@ -140,8 +146,29 @@ function looksLikeHang(dump: AnyRecord): boolean {
     return names.some((n) => waiting.test(n));
 }
 
+/** The stats file whole, and one bucket cut like the others. */
+async function writeWptFixtures(directory: string): Promise<void> {
+    const read = async (name: string): Promise<AnyRecord> =>
+        JSON.parse(await readFile(path.join(directory, name), 'utf8')) as AnyRecord;
+
+    await write('wpt-stats.json', await read('wpt-stats.json'));
+    await write(
+        `wpt-${WPT_BUCKET}.json`,
+        truncateTimingFile(await read(`wpt-${WPT_BUCKET}.json`), TESTS_PER_STATUS)
+    );
+}
+
 async function main(): Promise<void> {
     const argv = process.argv.slice(2);
+    const wptFlag = argv.indexOf('--wpt-from');
+    if (wptFlag >= 0) {
+        const directory = argv[wptFlag + 1];
+        if (directory === undefined) {
+            throw new Error('--wpt-from needs the directory the generator wrote to');
+        }
+        await writeWptFixtures(directory);
+        return;
+    }
     const dateFlag = argv.indexOf('--date');
     let date = dateFlag >= 0 ? argv[dateFlag + 1] : undefined;
 

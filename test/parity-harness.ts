@@ -56,6 +56,7 @@ import type { TreeherderClient, TreeherderJob } from '../lib/sources/treeherder.
 import { captureStreams } from '../cli/context.ts';
 import { diskCache } from '../cli/cache.ts';
 import { run } from '../cli/main.ts';
+import { statusLineData, testMarkerData } from './profile-markers.ts';
 
 const FIXTURES = new URL('./fixtures/', import.meta.url);
 
@@ -232,6 +233,9 @@ export function timingsByRun(push: PushFixture): Map<string, PushTiming[]> {
  *   markers inside its time range rather than from the `Test` marker, so a
  *   message written only onto the `Test` marker would be dropped by both and
  *   the comparison would be of two empty strings.
+ * - What was expected of each, as `test/profile-markers.ts` fills it in: the
+ *   pinned push only has the statuses, and a `FAIL` nothing expected is what
+ *   it holds.
  * - A `Crash` marker before a timing with a `crashSignature`, inside the
  *   timing's range so the claiming branch fires. A timing whose path has no
  *   test extension gets its crash marker placed **outside** any test range,
@@ -313,17 +317,16 @@ export function synthProfile(timings: readonly PushTiming[]): unknown {
         for (const entry of timing.allMessages) {
             push(
                 'FAIL',
-                { type: 'TestStatus', test: timing.path, message: entry.message },
+                statusLineData('FAIL', { type: 'TestStatus', test: timing.path, message: entry.message }),
                 start,
                 start
             );
         }
         // The `Test` marker's own `message`, which both parsers read as the
         // base before a `TestStatus` in range overrides it. It is where a
-        // SKIP's `skip-if:` reason lives: the override branch is gated on
-        // FAIL/TIMEOUT/ERROR in both, so a skip message written only as a
-        // `TestStatus` marker would be dropped by both parsers and the
-        // comparison would be of two empty strings.
+        // SKIP's `skip-if:` reason lives: the override is for a failure or a
+        // timeout in both, so a skip message written only as a `TestStatus`
+        // marker would be dropped by both parsers, and the skip with it.
         const marker: Record<string, unknown> = {
             type: 'Test',
             test: timing.path,
@@ -332,7 +335,7 @@ export function synthProfile(timings: readonly PushTiming[]): unknown {
         if (timing.message !== undefined) {
             marker['message'] = timing.message;
         }
-        push('test', marker, start, end);
+        push('test', testMarkerData(marker), start, end);
     }
 
     return {

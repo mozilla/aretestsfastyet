@@ -65,6 +65,7 @@ import type { TreeherderClient, TreeherderJob } from '../lib/sources/treeherder.
 import { captureStreams } from '../cli/context.ts';
 import { diskCache } from '../cli/cache.ts';
 import { run } from '../cli/main.ts';
+import { testMarkerData } from './profile-markers.ts';
 
 // =========================================================================
 // The table
@@ -963,7 +964,7 @@ function profileWithFailures(entries: { test: string; executions: number }[]): s
     for (const entry of entries) {
         for (let i = 0; i < entry.executions; i++) {
             markers.push({
-                data: { type: 'Test', test: entry.test, status: 'FAIL', message: 'boom' },
+                data: testMarkerData({ type: 'Test', test: entry.test, status: 'FAIL', message: 'boom' }),
                 start: clock++,
             });
         }
@@ -2018,9 +2019,14 @@ test('summary is a 7-day window per harness, from the stats file', async () => {
         assertFraming('summary', 'window', entry.current.dayCount, 7);
         assert.equal(entry.prior?.dayCount, 7, 'compared against the prior 7 days');
     }
+    // One per harness. The fixtures have no wpt file, so wpt has no row above.
     assert.deepEqual(
         [...requested].sort(),
-        ['mochitest-timings/mochitest-stats.json', 'xpcshell-timings/xpcshell-stats.json'],
+        [
+            'mochitest-timings/mochitest-stats.json',
+            'wpt-timings/wpt-stats.json',
+            'xpcshell-timings/xpcshell-stats.json',
+        ],
         'summary reads {harness}-stats.json, not the 21-day issues aggregate'
     );
 });
@@ -2273,7 +2279,7 @@ test('try counts an UNEXPECTED-PASS as a failure, as the page does', async () =>
     // said it would fail is a change the push caused, so leaving it out would
     // silently drop a real result. Asserted on output rather than by comparing
     // the two constant declarations, which would only prove the two files agree
-    // about a name.
+    // about a name. The test here passed, and so did a check marked todo.
     const path = 'dom/base/test/unit/test_unexpected_pass.js';
     const streams = captureStreams();
     const code = await run({
@@ -2287,13 +2293,16 @@ test('try counts an UNEXPECTED-PASS as a failure, as the page does', async () =>
                 meta: { startTime: 0 },
                 threads: [
                     {
-                        stringArray: ['test'],
+                        stringArray: ['test', 'UNEXPECTED-PASS'],
                         markers: {
-                            length: 1,
-                            name: [0],
-                            data: [{ type: 'Test', test: path, status: 'UNEXPECTED-PASS' }],
-                            startTime: [1],
-                            endTime: [2],
+                            length: 2,
+                            name: [1, 0],
+                            data: [
+                                { type: 'TestStatus', test: path, color: 'orange', message: 'this works now' },
+                                { type: 'Test', test: path, status: 'PASS', color: 'orange', unexpected_subtests: 1 },
+                            ],
+                            startTime: [1, 1],
+                            endTime: [1, 2],
                         },
                     },
                 ],
@@ -2315,14 +2324,12 @@ test('try counts an UNEXPECTED-PASS as a failure, as the page does', async () =>
 });
 
 /**
- * The other half: the CLI must *derive* `UNEXPECTED-PASS`, not merely classify
- * one handed to it.
+ * The other half: the CLI must *derive* `UNEXPECTED-PASS` from the test's own
+ * result too, not only from a check logged while it ran.
  *
- * The test above feeds `status: 'UNEXPECTED-PASS'` straight in, which proves
- * the constant is read and nothing about where the value comes from. Real
- * profiles never carry that status — the harness records `status: 'PASS'` with
+ * Real profiles never carry that status — the harness records `status: 'PASS'` with
  * an `expected` field, and the page turns the pair into `UNEXPECTED-PASS`
- * (`site/try.ts:455`). `data.expected` appeared nowhere in `cli/commands/try.ts`,
+ * (`site/try-profile-worker.ts`). `data.expected` appeared nowhere in `cli/commands/try.ts`,
  * so a now-wrong `fail-if` annotation was a row on the page and invisible here,
  * while `FAILURE_STATUSES` — shared by both since the hoist — listed a value
  * only one consumer could emit.
@@ -2338,7 +2345,7 @@ test('try derives UNEXPECTED-PASS from a PASS the manifest did not expect', asyn
                     markers: {
                         length: 1,
                         name: [0],
-                        data: [data],
+                        data: [testMarkerData(data)],
                         startTime: [1],
                         endTime: [2],
                     },
@@ -2373,9 +2380,9 @@ test('try derives UNEXPECTED-PASS from a PASS the manifest did not expect', asyn
     // The two neighbours, so the branch is a decision rather than a rewrite of
     // every PASS. A plain PASS is not a row at all...
     assert.deepEqual(await rowsFor({ type: 'Test', test: path, status: 'PASS' }), []);
-    // ...and neither is a PASS the manifest expected.
+    // ...and neither is a PASS the manifest lists as a known intermittent result.
     assert.deepEqual(
-        await rowsFor({ type: 'Test', test: path, status: 'PASS', expected: 'PASS' }),
+        await rowsFor({ type: 'Test', test: path, status: 'PASS', expected: 'FAIL', color: 'yellow' }),
         []
     );
 });
@@ -2675,7 +2682,7 @@ function profileWithRetryPass(path: string): string {
                 markers: {
                     length: markers.length,
                     name: markers.map((marker) => marker.name),
-                    data: markers.map((marker) => marker.data),
+                    data: markers.map((marker) => testMarkerData(marker.data)),
                     startTime: markers.map((marker) => marker.start),
                     endTime: markers.map((marker) => marker.end),
                 },
@@ -2723,7 +2730,7 @@ function profileWithAttempts(path: string, statuses: readonly string[]): string 
                 markers: {
                     length: markers.length,
                     name: markers.map((marker) => marker.name),
-                    data: markers.map((marker) => marker.data),
+                    data: markers.map((marker) => testMarkerData(marker.data)),
                     startTime: markers.map((marker) => marker.start),
                     endTime: markers.map((marker) => marker.end),
                 },

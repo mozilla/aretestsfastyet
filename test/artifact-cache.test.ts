@@ -57,6 +57,7 @@ import {
     isSettledPush,
     urlCacheHash,
 } from '../cli/cache.ts';
+import { testMarkerData } from './profile-markers.ts';
 
 /**
  * Runs a body with a fresh cache directory.
@@ -670,7 +671,7 @@ function tinyProfile(testPath: string): string {
                 markers: {
                     length: 1,
                     name: [0],
-                    data: [{ type: 'Test', test: testPath, status: 'FAIL', message: 'boom' }],
+                    data: [testMarkerData({ type: 'Test', test: testPath, status: 'FAIL', message: 'boom' })],
                     startTime: [1],
                     endTime: [2],
                 },

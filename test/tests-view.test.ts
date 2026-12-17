@@ -32,6 +32,7 @@ import {
     axisLabels,
     breadcrumb,
     folderPageUrl,
+    testNameParts,
     isHistoricalDate,
     isWholeWindow,
     issueLines,
@@ -207,6 +208,27 @@ test('the breadcrumb is every ancestor, root first', () => {
         { name: 'test', path: 'dom/base/test' },
     ]);
     assert.deepEqual(breadcrumb(''), []);
+});
+
+test('a test row names the folders below the one shown, then the test', () => {
+    assert.deepEqual(testNameParts('dom/base/test/browser/browser_a.js', 'dom/base'), {
+        folders: ['test', 'browser'],
+        name: 'browser_a.js',
+    });
+    assert.deepEqual(testNameParts('dom/base/test_a.html', 'dom/base'), {
+        folders: [],
+        name: 'test_a.html',
+    });
+    assert.deepEqual(testNameParts('dom/base/test_a.html', ''), {
+        folders: ['dom', 'base'],
+        name: 'test_a.html',
+    });
+    // The `/` of a wpt variant is not a folder.
+    assert.deepEqual(testNameParts('testing/web-platform/tests/mediacapture-record/legacy/MediaRecorder-stop.html?mimeType=video/webm;codecs=vp8,opus', 'testing/web-platform/tests/mediacapture-record'), {
+        folders: ['legacy'],
+        name: 'MediaRecorder-stop.html?mimeType=video/webm;codecs=vp8,opus',
+    });
+    assert.deepEqual(testNameParts('testing/web-platform/tests/mediacapture-record/MediaRecorder-stop.html?mimeType=video/webm;codecs=vp8,opus', 'testing/web-platform/tests/mediacapture-record'), { folders: [], name: 'MediaRecorder-stop.html?mimeType=video/webm;codecs=vp8,opus' });
 });
 
 // --- the worklist, over the real fixture ---------------------------------

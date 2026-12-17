@@ -77,9 +77,12 @@
 
 import { type DecodedTimingFile, type RunEntry } from '../lib/formats/decode.ts';
 import { formatDurationMs } from '../lib/model/duration.ts';
+import { type Harness, isHarness } from '../lib/model/harness.ts';
 import { extractPlatform } from '../lib/model/job-name.ts';
 import { classifyStatus } from '../lib/model/status.ts';
+import { searchfoxUrl } from '../lib/links.ts';
 import { displaySkipMessage, skipReason } from '../lib/model/skips.ts';
+import { splitTestPath } from '../lib/model/wpt-path.ts';
 import { type ConfigCoverage, coverageOf } from '../lib/query/coverage.ts';
 import {
     type TestIssue,
@@ -327,7 +330,10 @@ export function platformDisplayName(platform: string): string {
 
 /** Per-cell outcome counts, the unit everything downstream aggregates. */
 export interface Outcomes {
+    /** Runs that did what is expected: the passes and the expected failures. */
     passes: number;
+    /** The part of `passes` that failed as annotated. */
+    expectedFails: number;
     failures: number;
     timeouts: number;
     crashes: number;
@@ -336,12 +342,13 @@ export interface Outcomes {
 
 /** A fresh zeroed cell. */
 export function emptyOutcomes(): Outcomes {
-    return { passes: 0, failures: 0, timeouts: 0, crashes: 0, skips: 0 };
+    return { passes: 0, expectedFails: 0, failures: 0, timeouts: 0, crashes: 0, skips: 0 };
 }
 
 /** Adds `from` into `into`, in place. */
 function addOutcomes(into: Outcomes, from: Outcomes): void {
     into.passes += from.passes;
+    into.expectedFails += from.expectedFails;
     into.failures += from.failures;
     into.timeouts += from.timeouts;
     into.crashes += from.crashes;
@@ -365,7 +372,8 @@ export function outcomeSignature(d: Outcomes): string {
         return d.skips > 0 ? 'skip' : 'absent';
     }
     return (
-        (d.passes > 0 ? 'p' : '') +
+        (d.passes > d.expectedFails ? 'p' : '') +
+        (d.expectedFails > 0 ? 'x' : '') +
         (d.failures > 0 ? 'f' : '') +
         (d.timeouts > 0 ? 't' : '') +
         (d.crashes > 0 ? 'c' : '')
@@ -564,18 +572,13 @@ export function computeDisplayMappings(configs: readonly ConfigCoverage[]): Disp
 /**
  * A coverage row as the page's outcome counters.
  *
- * The one mapping that is not a rename: `expectedFailCount` folds into
- * `passes`. `lib/model/status.ts` splits `EXPECTED-FAIL` out on purpose — a
- * `fail-if` annotation that fires is neither a pass nor a failure — while
- * `calculateJobNameBreakdown` puts it in the pass bucket by listing it among
- * the non-failures (`old/test.html:2625`). Folding it back here is what keeps every
- * cell's badge percentage identical to the old page's; splitting it out would
- * be a behaviour change this migration is not making, and one with no UI to
- * show it in.
+ * `expectedFailCount` stays in `passes`, as on the old page (`old/test.html:2625`),
+ * so every badge percentage is unchanged; `expectedFails` only picks the badge.
  */
 function outcomesOfConfig(config: ConfigCoverage): Outcomes {
     return {
         passes: config.passCount + config.expectedFailCount,
+        expectedFails: config.expectedFailCount,
         failures: config.failCount,
         timeouts: config.timeoutCount,
         crashes: config.crashCount,
@@ -596,20 +599,31 @@ export function displayVariantOf(mappings: DisplayMappings, jobName: string): st
     return variant;
 }
 
+/** The harness's word in a job name. A wpt job says `web-platform-tests`, never `wpt`. */
+const JOB_TOKENS: Readonly<Record<Harness, string>> = {
+    xpcshell: 'xpcshell',
+    mochitest: 'mochitest',
+    wpt: 'web-platform-tests',
+};
+
 /**
  * A job variant as the page labels it, without the harness the page header
  * already names: `opt-mochitest-browser-chrome` is `opt browser-chrome` on a
  * mochitest's page, `debug-xpcshell-msix` is `debug msix` on an xpcshell test's.
  * The space, not a dash, where the harness was, so the label does not read as
  * a job name. A variant without the harness in it is returned unchanged.
+ *
+ * The harness is named in a job by its `JOB_TOKENS` word, which can be several
+ * dash-separated words: `debug-web-platform-tests-nofis` is `debug nofis`.
  */
 export function variantLabel(variant: string, harness: string): string {
     const parts = variant.split('-');
-    const at = parts.indexOf(harness);
+    const token = (isHarness(harness) ? JOB_TOKENS[harness] : harness).split('-');
+    const at = parts.findIndex((_, start) => token.every((word, i) => parts[start + i] === word));
     if (at === -1) {
         return variant;
     }
-    return [parts.slice(0, at).join('-'), parts.slice(at + 1).join('-')]
+    return [parts.slice(0, at).join('-'), parts.slice(at + token.length).join('-')]
         .filter((part) => part !== '')
         .join(' ') || variant;
 }
@@ -643,7 +657,7 @@ export function splitCellKey(key: string): { variant: string; platform: string }
 
 /** One badge in a cell. The kind is the CSS class suffix, `badge-${kind}`. */
 export interface CellBadge {
-    kind: 'fail' | 'crash' | 'timeout' | 'pass' | 'skip';
+    kind: 'fail' | 'crash' | 'timeout' | 'pass' | 'expected-fail' | 'skip';
     /** `FAIL`, `PASS`, … — the badge's own text. */
     label: string;
     /**
@@ -831,7 +845,7 @@ export function buildJobTable(
                 // Upstream computes this from the rendered DOM after the fact
                 // (`old/test.html:3168`): a cell with no fail/crash/timeout/skip
                 // badge gets `no-hover`. Same predicate, from the values.
-                noHover: !badges.some((badge) => badge.kind !== 'pass'),
+                noHover: !badges.some((badge) => badge.kind !== 'pass' && badge.kind !== 'expected-fail'),
             };
         }),
     }));
@@ -866,10 +880,15 @@ export function buildJobTable(
  * be told only about crashes would hide that the cell also failed 40 times.
  * The PASS and SKIP badges have their own, narrower tooltips.
  */
+function expectedFailsText(count: number): string {
+    return `${count} expected failure${count !== 1 ? 's' : ''}`;
+}
+
 function cellBadges(d: Outcomes, skipMessages: Map<string, number>): CellBadge[] {
     const badges: CellBadge[] = [];
     const total = d.passes + d.failures + d.timeouts + d.crashes;
     const issues = d.failures + d.timeouts + d.crashes;
+    const passes = d.passes - d.expectedFails;
 
     if (issues > 0) {
         const lines: string[] = [];
@@ -882,8 +901,11 @@ function cellBadges(d: Outcomes, skipMessages: Map<string, number>): CellBadge[]
         if (d.timeouts > 0) {
             lines.push(`${d.timeouts} timeout${d.timeouts !== 1 ? 's' : ''}`);
         }
-        if (d.passes > 0) {
-            lines.push(`${d.passes} pass${d.passes !== 1 ? 'es' : ''}`);
+        if (passes > 0) {
+            lines.push(`${passes} pass${passes !== 1 ? 'es' : ''}`);
+        }
+        if (d.expectedFails > 0) {
+            lines.push(expectedFailsText(d.expectedFails));
         }
         lines.push(`${total} total runs`);
         const tooltip = lines.join('\n');
@@ -914,13 +936,24 @@ function cellBadges(d: Outcomes, skipMessages: Map<string, number>): CellBadge[]
                 tooltip,
             });
         }
-    } else if (total > 0) {
-        badges.push({
-            kind: 'pass',
-            label: 'PASS',
-            percentText: null,
-            tooltip: `${d.passes} run${d.passes !== 1 ? 's' : ''}`,
-        });
+    } else {
+        if (passes > 0) {
+            badges.push({
+                kind: 'pass',
+                label: 'PASS',
+                percentText: null,
+                tooltip: `${passes} run${passes !== 1 ? 's' : ''}`,
+            });
+        }
+        // A test that fails as annotated is not a pass to the reader.
+        if (d.expectedFails > 0) {
+            badges.push({
+                kind: 'expected-fail',
+                label: 'EXPECTED FAIL',
+                percentText: null,
+                tooltip: expectedFailsText(d.expectedFails),
+            });
+        }
     }
 
     if (d.skips > 0) {
@@ -1211,8 +1244,11 @@ export function buildDayCellMatrix(
             }
             switch (kind) {
                 case 'pass':
+                    cell.passes += target.count;
+                    break;
                 case 'expected-fail':
                     cell.passes += target.count;
+                    cell.expectedFails += target.count;
                     break;
                 case 'fail':
                     cell.failures += target.count;
@@ -1331,10 +1367,17 @@ export function filteredCell(
     >();
     for (const badge of cell.badges) {
         if (badge.kind === 'pass') {
+            const passes = f.passes - f.expectedFails;
             badges.set('pass', {
-                visible: f.passes > 0,
+                visible: passes > 0,
                 percentText: null,
-                tooltip: `${f.passes} run${f.passes !== 1 ? 's' : ''}`,
+                tooltip: `${passes} run${passes !== 1 ? 's' : ''}`,
+            });
+        } else if (badge.kind === 'expected-fail') {
+            badges.set('expected-fail', {
+                visible: f.expectedFails > 0,
+                percentText: null,
+                tooltip: expectedFailsText(f.expectedFails),
             });
         } else if (badge.kind === 'skip') {
             badges.set('skip', {
@@ -2002,10 +2045,10 @@ export function formatCount(value: number): string {
 export interface TestView {
     /** The full path, as given. */
     testPath: string;
-    /** The filename — the `<h1>`. */
+    /** The filename, with its variant for a web-platform-test: what its markers say. */
     testName: string;
     /** The harness the data was actually found under. */
-    harness: string;
+    harness: Harness;
     /** Bugzilla component, or `null`. */
     component: string | null;
     /** `https://searchfox.org/...`. */
@@ -2038,6 +2081,30 @@ export interface TestViewMetadata {
 }
 
 /**
+ * `a/foo.html?url=/b/bar.html` -> `foo.html?url=/b/bar.html`, not `bar.html`.
+ *
+ * A web-platform-test keeps its variant, as the profiler's markers do.
+ */
+export function testNameOf(testPath: string): string {
+    return splitTestPath(testPath).name;
+}
+
+/** The folders of a test, each with the path up to it, then the test's name. */
+export function testPathSegments(testPath: string): {
+    folders: { name: string; path: string }[];
+    name: string;
+} {
+    const { directory, name } = splitTestPath(testPath);
+    const folders: { name: string; path: string }[] = [];
+    let path = '';
+    for (const part of directory === '' ? [] : directory.split('/')) {
+        path = path === '' ? part : `${path}/${part}`;
+        folders.push({ name: part, path });
+    }
+    return { folders, name };
+}
+
+/**
  * Builds the whole view for a test that was found.
  *
  * The section order is fixed and is upstream's (`old/test.html:2452-2504`): header,
@@ -2052,12 +2119,13 @@ export function buildTestView(
         testId: number;
         testPath: string;
         component: string | null;
-        harness: string;
+        harness: Harness;
         stats: TestStats;
         metadata: TestViewMetadata;
     }
 ): TestView {
     const { testId, testPath, stats, metadata } = options;
+    const testName = testNameOf(testPath);
     // In the page's own walk order, not `coverageOf`'s sorted order: a tie in
     // the row sort is broken by this. See `coverageInPageOrder`.
     const configs = coverageInPageOrder(file, testId);
@@ -2069,16 +2137,16 @@ export function buildTestView(
 
     return {
         testPath,
-        testName: testPath.split('/').pop() ?? testPath,
+        testName,
         harness: options.harness,
         component: options.component,
-        searchfoxUrl: `https://searchfox.org/mozilla-central/source/${testPath}`,
+        searchfoxUrl: searchfoxUrl(testPath),
         dateRangeText:
             metadata.startDate && metadata.endDate
                 ? `${metadata.days} days (${metadata.startDate} to ${metadata.endDate})`
                 : '',
         jobTableDateInfo: jobTableDateInfo(metadata),
-        documentTitle: `${testPath.split('/').pop() ?? testPath} - Test Info`,
+        documentTitle: `${testName} - Test Info`,
         stats,
         summary: summaryStats(stats),
         rates,
@@ -2106,4 +2174,23 @@ function jobTableDateInfo(metadata: TestViewMetadata): string {
         return `${metadata.days} days, ${metadata.startDate} to ${metadata.endDate}`;
     }
     return metadata.date ?? '';
+}
+
+// --- runs -----------------------------------------------------------------
+
+/**
+ * Runs newest first, each dated only when its day is not that of the line
+ * above, so that a day's runs read as a group. Undated runs go last.
+ */
+export function datedRuns<T extends { date: string | null }>(
+    runs: readonly T[]
+): (T & { dateLabel: string })[] {
+    let last: string | null = null;
+    return [...runs]
+        .sort((a, b) => (b.date ?? '').localeCompare(a.date ?? ''))
+        .map((run) => {
+            const dateLabel = run.date === null || run.date === last ? '' : run.date;
+            last = run.date;
+            return { ...run, dateLabel };
+        });
 }

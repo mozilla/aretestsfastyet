@@ -30,6 +30,7 @@ import { chunkOfTask } from '../../lib/formats/buckets.ts';
 import type { DecodedTimingFile, RunEntry } from '../../lib/formats/decode.ts';
 import { type TestIdentity, normalizeTaskId, parseTaskId } from '../../lib/formats/tables.ts';
 import { withChunkSuffix } from '../../lib/model/job-name.ts';
+import { splitTestPath } from '../../lib/model/wpt-path.ts';
 import { dateOfDay } from '../../lib/query/flakiness.ts';
 import { CANDIDATE_LIMIT, resolveTest } from '../../lib/query/test-lookup.ts';
 import {
@@ -524,12 +525,19 @@ async function lookUpTest(context: CommandContext, testPath: string): Promise<Lo
         );
     }
     throw notFoundError(
-        // The list step reads both harnesses, whichever bucket was read.
-        `No test path in the xpcshell and mochitest 21-day data contains "${resolution.query}", ` +
+        // Only the harnesses whose test list was found were searched.
+        `No test path in the ${listOfHarnesses(loaders.listedHarnesses)} 21-day data contains "${resolution.query}", ` +
             `so this reports nothing about the test itself.`,
         'It may have been renamed, added after the window started, or never run in CI. ' +
             'Check the spelling, or pass a longer fragment of the path.'
     );
+}
+
+/** "xpcshell and mochitest", "xpcshell, mochitest and wpt". */
+function listOfHarnesses(harnesses: readonly string[]): string {
+    return harnesses.length <= 1
+        ? harnesses.join('')
+        : `${harnesses.slice(0, -1).join(', ')} and ${harnesses[harnesses.length - 1]}`;
 }
 
 /** Runs the command. */
@@ -2402,8 +2410,8 @@ function describeWindow(metadata: TestJson['metadata']): string {
 
 /** The directory a test lives in. */
 function dirOf(path: string): string {
-    const slash = path.lastIndexOf('/');
-    return slash === -1 ? '.' : path.slice(0, slash);
+    const { directory } = splitTestPath(path);
+    return directory === '' ? '.' : directory;
 }
 
 /** Collapses a multi-line message onto one line for a table cell. */

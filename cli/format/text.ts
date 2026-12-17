@@ -12,6 +12,8 @@
  * a caller concluding there is not.
  */
 
+import { splitTestPath } from '../../lib/model/wpt-path.ts';
+
 /** A column of a text table. */
 export interface Column {
     header: string;
@@ -657,7 +659,9 @@ export function truncatePath(value: string, maxWidth: number): string {
     if (maxWidth <= 0 || value.length <= maxWidth) {
         return value;
     }
-    const segments = value.split('/');
+    // A wpt variant can hold a `/`: it stays with the name, as one segment.
+    const { directory, name } = splitTestPath(value);
+    const segments = directory === '' ? [name] : [...directory.split('/'), name];
     // Grow the tail one segment at a time while it still fits under the
     // budget, which the `…/` prefix eats two characters of.
     let kept = '';

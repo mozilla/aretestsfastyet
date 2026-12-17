@@ -113,6 +113,11 @@
             color: #7b1fa2;
         }
 
+        .harness-wpt {
+            background-color: #e0f2f1;
+            color: #00695c;
+        }
+
         .summary-stats {
             display: flex;
             gap: 20px;
@@ -318,6 +323,7 @@
         }
 
         .badge-pass { background-color: #28a745; color: #fff; }
+        .badge-expected-fail { background-color: #4f7f5a; color: #fff; }
         .badge-skip { background-color: #6c757d; color: #fff; }
         .badge-fail { background-color: #ff8c00; color: #fff; }
         .badge-crash { background-color: #dc3545; color: #fff; }
@@ -617,6 +623,6 @@
         <div id="content" style="display: none;"></div>
     </div>
 
-    <script type="module" src="./test.ts"></script>
+    <script type="module" src="./test-main.ts"></script>
 </body>
 </html>

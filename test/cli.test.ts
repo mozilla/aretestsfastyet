@@ -47,6 +47,8 @@ import { ExitCode } from '../cli/errors.ts';
 import { type CommandContext, captureStreams } from '../cli/context.ts';
 import { diskCache } from '../cli/cache.ts';
 import { COMMAND_NAMES, run } from '../cli/main.ts';
+import { statusLineData, testMarkerData } from './profile-markers.ts';
+import { withRenamedTests } from './wpt-fixture.ts';
 
 const FIXTURES = new URL('./fixtures/', import.meta.url);
 
@@ -269,7 +271,7 @@ test('--day and --since together is a usage error', async () => {
 test('--harness rejects an unknown harness', async () => {
     const { code, stderr } = await invoke(['test', TEST_PATH, '--harness', 'reftest']);
     assert.equal(code, ExitCode.Usage);
-    assert.match(stderr, /expects xpcshell or mochitest/);
+    assert.match(stderr, /expects xpcshell, mochitest or wpt/);
 });
 
 test('an unknown command exits 1 and lists what exists', async () => {
@@ -2388,6 +2390,12 @@ test('truncatePath() drops leading directories, never the filename', async () =>
     const tiny = truncatePath(long, 12);
     assert.ok(tiny.length <= 12);
     assert.ok(tiny.endsWith('.html'), `the distinguishing tail survives: ${tiny}`);
+
+    // The `/` of a wpt variant does not make its tail a file name: the name
+    // and its variant are kept or cut as one.
+    const variant = 'testing/web-platform/tests/mediacapture-record/MediaRecorder-stop.html?mimeType=video/webm;codecs=vp8,opus';
+    assert.equal(truncatePath(variant, 70), '…/MediaRecorder-stop.html?mimeType=video/webm;codecs=vp8,opus');
+    assert.equal(truncatePath(variant, 40), '…tml?mimeType=video/webm;codecs=vp8,opus');
 });
 
 test('the try test column truncates paths from the left', async () => {
@@ -2620,8 +2628,18 @@ test('harness inference follows detectHarness for every rule', async () => {
         ['netwerk/test/unit/test_bug1195415.js', 'xpcshell'],
         ['some/dir/browser_foo.html', 'mochitest'],
         ['toolkit/content/tests/chrome/test_menupopup_scroll_amount.xhtml', 'mochitest'],
+        ['dom/base/test/test_treewalker_nextsibling.xml', 'mochitest'],
         ['no_prefix.js', 'xpcshell'],
         ['test_at_root.html', 'mochitest'],
+        // The wpt tree decides before the extension does.
+        ['testing/web-platform/tests/dom/nodes/Node-cloneNode.html', 'wpt'],
+        ['testing/web-platform/tests/fetch/api/basic/accept-header.any.worker.html', 'wpt'],
+        ['testing/web-platform/mozilla/tests/dom/foo.html?variant=1', 'wpt'],
+        ['testing/web-platform/tests/webdriver/tests/classic/get_title/get.py', 'wpt'],
+        ['testing/web-platform/tests/dom', 'wpt'],
+        ['/dom/nodes/Node-cloneNode.html', 'wpt'],
+        // Outside the tree, a directory is still xpcshell.
+        ['testing/xpcshell', 'xpcshell'],
     ];
     for (const [path, expected] of cases) {
         assert.equal(detectHarness(path), expected, path);
@@ -2731,9 +2749,15 @@ test('the cache keys on the file name, so two files do not share an entry', asyn
         // cache must still report each harness's own numbers. Under a shared
         // key one of them silently becomes a copy of the other.
         const first = json(streams.stdout);
+        const coldRequests = source.requested.length;
         const warmStreams = captureStreams();
         await run({ argv: ['summary', '--json'], streams: warmStreams, source: wrapped, cache });
-        assert.equal(source.requested.length, 2, 'the warm run fetched nothing');
+        // The fixtures have no wpt file, and a miss is never cached.
+        assert.deepEqual(
+            source.requested.slice(coldRequests),
+            ['wpt-timings/wpt-stats.json'],
+            'the warm run fetched nothing it already had'
+        );
         const second = json(warmStreams.stdout);
         assert.deepEqual(second, first, 'the cached answer matches the fetched one');
         const harnesses = second['harnesses'] as { harness: string; current: Record<string, number> }[];
@@ -3012,18 +3036,18 @@ function profileWith(
         message?: string;
         color?: string;
         signature?: string;
-        /** For `TestStatus`: the marker name, `FAIL` (default) or `ERROR`. */
-        markerName?: 'FAIL' | 'ERROR';
+        /** For `TestStatus`: the marker name, `FAIL` when absent. */
+        markerName?: 'FAIL' | 'ERROR' | 'KNOWN-FAIL';
         start: number;
         end: number;
     }[]
 ): string {
     // Index 0 is `test`; `FAIL` and `ERROR` get their own indexes so a
     // `TestStatus` marker can be named one of them, as the harness names them.
-    const stringArray = ['test', 'other', 'FAIL', 'ERROR'];
+    const stringArray = ['test', 'other', 'FAIL', 'ERROR', 'KNOWN-FAIL'];
     const nameIndexOf = (entry: (typeof entries)[number]): number => {
         if (entry.type === 'Test') return 0;
-        if (entry.type === 'TestStatus') return entry.markerName === 'ERROR' ? 3 : 2;
+        if (entry.type === 'TestStatus') return stringArray.indexOf(entry.markerName ?? 'FAIL');
         return 1;
     };
     const data = entries.map((entry) => {
@@ -3034,6 +3058,9 @@ function profileWith(
         if (entry.message !== undefined) record['message'] = entry.message;
         if (entry.color !== undefined) record['color'] = entry.color;
         if (entry.signature !== undefined) record['signature'] = entry.signature;
+        // What was expected, when the entry does not say: a failure nobody expected.
+        if (entry.type === 'Test') return testMarkerData(record);
+        if (entry.type === 'TestStatus') return statusLineData(entry.markerName ?? 'FAIL', record);
         return record;
     });
     return JSON.stringify({
@@ -3542,13 +3569,21 @@ test('try reads a failure message off the TestStatus markers, not the Test marke
                     start: 15,
                     end: 15,
                 },
-                // Outside the range, so it belongs to no execution here.
+                // After the execution ended: one of its lines too, and not the first.
                 {
                     type: 'TestStatus',
                     test: TEST_PATH,
-                    message: 'from some other execution',
+                    message: 'logged after the execution ended',
                     start: 90,
                     end: 90,
+                },
+                // Before the test first ran, so it belongs to no execution.
+                {
+                    type: 'TestStatus',
+                    test: TEST_PATH,
+                    message: 'logged before the test ran',
+                    start: 5,
+                    end: 5,
                 },
             ]),
         }),
@@ -3563,7 +3598,7 @@ test('try reads a failure message off the TestStatus markers, not the Test marke
     assert.deepEqual(
         all[0]!.messages,
         ['the real failure message'],
-        'the message on the TestStatus marker inside the range, and only that one'
+        'the first message logged once the execution had started, and only that one'
     );
     // The whole point: with a message there is something to compare, so the
     // failure can reach a verdict instead of being parked as uncomparable.
@@ -3619,8 +3654,8 @@ test('try prefers the TestStatus message over the Test marker’s own', async ()
 /**
  * The upper bound of the range. Two executions of the same test in one job —
  * the harness's rerun is exactly that — each have their own messages, and a
- * lookup that only checks `time >= start` takes the first one for both, so the
- * rerun reports the initial run's failure.
+ * lookup that only checks `time >= start` gives the first execution those of
+ * both, so the rerun reports none.
  */
 test('try does not take a later execution’s message for an earlier one', async () => {
     const streams = captureStreams();
@@ -3634,14 +3669,13 @@ test('try does not take a later execution’s message for an earlier one', async
             TASK1: profileWith([
                 // Two executions, each with its own message. Only the upper
                 // bound of the range keeps them apart: without it the first
-                // execution's lookup runs past its own end and finds the
-                // second's marker, so both report the first message and the
-                // second one is never seen.
+                // execution's lookup runs past the start of the second and
+                // finds its marker, so the second one's message is never seen.
                 // The first execution logs nothing while it runs.
                 { type: 'Test', test: TEST_PATH, status: 'FAIL', start: 10, end: 20 },
                 // Logged *between* the two executions — during teardown, and
-                // so inside neither test's range. Without the upper bound the
-                // first execution reaches forward and claims it.
+                // so inside neither test's range. It is a result of the
+                // execution that had ended, not of the one about to start.
                 {
                     type: 'TestStatus',
                     test: TEST_PATH,
@@ -3667,16 +3701,15 @@ test('try does not take a later execution’s message for an earlier one', async
         ...(result['newIntermittents'] as { messages: string[] }[]),
     ];
     assert.equal(all.length, 1);
-    // Only the message logged inside an execution's own range. A lookup
-    // unbounded at the top attributes the teardown line to the first
-    // execution, which is a message that test never produced.
-    assert.deepEqual(all[0]!.messages, ['the second execution failed here']);
+    // One message per execution, in order: the teardown line for the first,
+    // and for the second the one logged inside its own range.
+    assert.deepEqual(all[0]!.messages, ['logged between the two executions', 'the second execution failed here']);
 });
 
 /**
  * Only failing executions gather a message. A `PASS` that happens to overlap a
- * `TestStatus` marker — the harness logs plenty of them for tests that
- * recovered — must not acquire one, because a passing execution with a failure
+ * `TestStatus` marker — the harness logs one for every check that fails as
+ * expected — must not acquire one, because a passing execution with a failure
  * message is not a thing and it would pollute the messages the same-message
  * comparison runs on.
  */
@@ -3700,10 +3733,12 @@ test('try does not attach a failure message to a passing execution', async () =>
                     start: 15,
                     end: 15,
                 },
-                // Then passed on rerun, overlapping a leftover status marker.
+                // Then passed on rerun, overlapping a check known to fail.
                 { type: 'Test', test: TEST_PATH, status: 'PASS', start: 35, end: 45 },
                 {
                     type: 'TestStatus',
+                    markerName: 'KNOWN-FAIL',
+                    color: 'yellow',
                     test: TEST_PATH,
                     message: 'logged during the passing rerun',
                     start: 40,
@@ -3747,13 +3782,14 @@ test('parseTestMarkers attaches a message only to a failing execution', async ()
     const { parseTestMarkers } = await import('../cli/commands/try.ts');
     const profile = JSON.parse(
         profileWith([
-            // A pass, overlapping a status marker the harness logged for a
-            // check that failed and then recovered.
+            // A pass, overlapping an error the harness logged: the run keeps
+            // the line, so only the status decides.
             { type: 'Test', test: TEST_PATH, status: 'PASS', start: 10, end: 20 },
             {
                 type: 'TestStatus',
+                markerName: 'ERROR',
                 test: TEST_PATH,
-                message: 'a check that failed and then recovered',
+                message: 'an error logged during the pass',
                 start: 15,
                 end: 15,
             },
@@ -3773,6 +3809,7 @@ test('parseTestMarkers attaches a message only to a failing execution', async ()
     const pass = timings.find((timing) => timing.status === 'PASS');
     assert.ok(pass !== undefined, 'the passing execution is parsed');
     assert.equal(pass.message, null, 'a passing execution carries no failure message');
+    assert.deepEqual(pass.messages, ['an error logged during the pass']);
 
     const fail = timings.find((timing) => timing.status === 'FAIL');
     assert.ok(fail !== undefined);
@@ -4786,7 +4823,7 @@ test('try derives the parallel suffix from the parallel range', async () => {
  * The CRLF fold, end to end through the command.
  *
  * `lib/model/failure-message.ts` owns the rule and `test/try-parity.test.ts`
- * pins the page's worker copy against it. This asserts the third thing neither
+ * pins that the page's worker applies it. This asserts the third thing neither
  * covers: that the CLI's reported `messages` have been through it, so a
  * Windows job's message and a Linux job's message of the same failure are one
  * entry rather than two that print identically.
@@ -5365,4 +5402,93 @@ test('try --help documents both Lando forms', async () => {
             );
         }
     }
+});
+
+// --- web-platform-tests ---------------------------------------------------
+
+/** `fixtureSource()`, plus the wpt files a published wpt index would add. */
+function fixtureSourceWithWpt(): DataSource & { requested: string[] } {
+    const base = fixtureSource();
+    const wpt: Record<string, string> = {
+        'wpt-timings/wpt-00.json': 'wpt-00.json',
+        'wpt-timings/wpt-stats.json': 'wpt-stats.json',
+        // The test list is served from the bucket, like `fixtureSource()` does.
+        'wpt-timings/wpt-issues.json': 'wpt-00.json',
+    };
+    return {
+        name: base.name,
+        requested: base.requested,
+        async fetch(name) {
+            const local = wpt[`${name.index}/${name.filename}`];
+            if (local === undefined) {
+                return base.fetch(name);
+            }
+            base.requested.push(`${name.index}/${name.filename}`);
+            return new Uint8Array(await readFile(new URL(`./fixtures/${local}`, import.meta.url)));
+        },
+    };
+}
+
+/** A wpt test of the fixture with a variant, which the shell would need quoted. */
+const WPT_VARIANT_TEST =
+    'testing/web-platform/tests/html/browsers/origin/cross-origin-objects/' +
+    'location-properties-smoke-test.window.html?toString';
+
+test('a wpt test is read from the wpt bucket, variant and all', async () => {
+    const { code, stdout, source } = await invoke(['test', WPT_VARIANT_TEST, '--json'], {
+        source: fixtureSourceWithWpt(),
+    });
+    assert.equal(code, ExitCode.Success);
+    const result = json(stdout);
+    // The tree decides, before the filename: `.html` alone would be mochitest.
+    assert.equal(result['harness'], 'wpt');
+    assert.equal(result['path'], WPT_VARIANT_TEST);
+    assert.deepEqual(source.requested, ['wpt-timings/wpt-00.json']);
+    const totals = result['totals'] as Record<string, number>;
+    assert.ok(totals['passCount']! > 0);
+    assert.equal(totals['failCount'], 0);
+});
+
+test('a wpt variant that holds a slash is named whole, apart from its directory', async () => {
+    const renamed = 'testing/web-platform/tests/mediacapture-record/MediaRecorder-stop.html?mimeType=video/webm;codecs=vp8,opus';
+    const base = fixtureSourceWithWpt();
+    const source: DataSource & { requested: string[] } = {
+        name: base.name,
+        requested: base.requested,
+        // Whichever bucket the new name hashes into, it is the fixture renamed.
+        async fetch(name) {
+            const bucket = /^wpt-[0-9a-f]{2}\.json$/.test(name.filename);
+            const bytes = await base.fetch(bucket ? { ...name, filename: 'wpt-00.json' } : name);
+            const file = JSON.parse(new TextDecoder().decode(bytes));
+            const renames = new Map([[WPT_VARIANT_TEST, renamed]]);
+            return new TextEncoder().encode(JSON.stringify(withRenamedTests(file, renames)));
+        },
+    };
+    const { code, stdout } = await invoke(['test', renamed], { source });
+    assert.equal(code, ExitCode.Success);
+    assert.equal(stdout.split('\n')[0], 'MediaRecorder-stop.html?mimeType=video/webm;codecs=vp8,opus — testing/web-platform/tests/mediacapture-record');
+});
+
+test('a fragment of a wpt path resolves through the wpt test list', async () => {
+    const { code, stdout } = await invoke(['test', 'location-properties-smoke', '--json'], {
+        source: fixtureSourceWithWpt(),
+    });
+    assert.equal(code, ExitCode.Success);
+    assert.equal(json(stdout)['path'], WPT_VARIANT_TEST);
+});
+
+test('summary and the not-found message name wpt once its files are published', async () => {
+    const summary = await invoke(['summary', '--json'], { source: fixtureSourceWithWpt() });
+    assert.equal(summary.code, ExitCode.Success);
+    assert.deepEqual(
+        (json(summary.stdout)['harnesses'] as { harness: string }[]).map((entry) => entry.harness),
+        ['xpcshell', 'mochitest', 'wpt']
+    );
+
+    const missing = await invoke(['test', 'no_such_test_anywhere'], { source: fixtureSourceWithWpt() });
+    assert.equal(missing.code, ExitCode.NotFound);
+    assert.match(
+        missing.stderr,
+        /No test path in the xpcshell, mochitest and wpt 21-day data contains/
+    );
 });

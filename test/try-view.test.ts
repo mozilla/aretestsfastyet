@@ -1665,9 +1665,9 @@ test('the "profile uploaded in" notice yields the artifact filename', () => {
 });
 
 test('the notice keeps the .gz of a gzipped profile', () => {
-    // Same regex as `uploadedProfileName` (`lib/links.ts`), duplicated for the
-    // worker bundle, so it needs the same coverage: `.json` is a prefix of
-    // `.json.gz`, and a pattern ending at `.json` truncates instead of failing.
+    // Same regex as `uploadedProfileName` (`lib/links.ts`), so it needs the
+    // same coverage: `.json` is a prefix of `.json.gz`, and a pattern ending at
+    // `.json` truncates instead of failing.
     assert.equal(
         extractUploadedProfileName(
             'Found unexpected failures during the test; profile uploaded in profile_test_foo.js.json.gz'
@@ -1750,7 +1750,10 @@ test('the pinned push really does carry uploaded profiles', () => {
 test('the verdict is weaker for an empty permanent table than for a green push', () => {
     const green = noFailuresText({ noTestFailuresAtAll: true, otherFailedJobCount: 0 });
     assert.equal(green.verdict, 'No test failures — the patches might be ready to land.');
-    assert.equal(green.caveat, 'This page only covers mochitest and xpcshell failures.');
+    assert.equal(
+        green.caveat,
+        'This page only covers mochitest, xpcshell and web-platform-tests failures.'
+    );
     assert.equal(green.caveatHasLink, false);
 
     const noPerma = noFailuresText({ noTestFailuresAtAll: false, otherFailedJobCount: 0 });
@@ -1762,7 +1765,7 @@ test('a green verdict next to a failed build says so and links Treeherder', () =
     assert.equal(one.caveatHasLink, true);
     assert.equal(
         one.caveat,
-        'But this page only covers mochitest and xpcshell, and 1 other job failed: '
+        'But this page only covers mochitest, xpcshell and web-platform-tests, and 1 other job failed: '
     );
     const many = noFailuresText({ noTestFailuresAtAll: true, otherFailedJobCount: 3 });
     assert.match(many.caveat, /and 3 other jobs failed: $/);
@@ -2090,6 +2093,11 @@ test('abbreviatePath cuts each directory to a letter and keeps the file name', (
         file: 'languagePackUpdates.js',
     });
     assert.deepEqual(abbreviatePath('test_top.js'), { dirs: '', file: 'test_top.js' });
+    // A wpt variant is part of the file name, with the `/` it can hold.
+    assert.deepEqual(abbreviatePath('testing/web-platform/tests/mediacapture-record/MediaRecorder-stop.html?mimeType=video/webm;codecs=vp8,opus'), {
+        dirs: 't/w/t/m/',
+        file: 'MediaRecorder-stop.html?mimeType=video/webm;codecs=vp8,opus',
+    });
 });
 
 test('initials drop the e-mail address', () => {

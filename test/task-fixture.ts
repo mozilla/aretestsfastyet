@@ -5,6 +5,16 @@
  * against a manifest — one of each thing `task.html` renders differently.
  */
 
+import { statusLineData, testMarkerData } from './profile-markers.ts';
+
+/** What was expected, where the fixture does not say: a failure nobody expected. */
+function markerData(name: string, data: Record<string, unknown>): Record<string, unknown> {
+    if (data['type'] === 'Test') {
+        return testMarkerData(data);
+    }
+    return data['type'] === 'TestStatus' ? statusLineData(name, data) : data;
+}
+
 /** The profile described above. */
 export function sampleProfile(): unknown {
     const stringArray = [
@@ -50,7 +60,12 @@ export function sampleProfile(): unknown {
             start: 480,
             end: 480,
         },
-        { name: 0, data: { type: 'Test', test: 'a/browser_skip.js', status: 'SKIP' }, start: 500, end: 500 },
+        {
+            name: 0,
+            data: { type: 'Test', test: 'a/browser_skip.js', status: 'SKIP', message: 'skip-if: debug' },
+            start: 500,
+            end: 500,
+        },
         { name: 0, data: { type: 'Test', test: 'a/browser_twice.js', status: 'FAIL' }, start: 600, end: 650 },
         {
             name: 2,
@@ -97,7 +112,7 @@ export function sampleProfile(): unknown {
                 markers: {
                     length: markers.length,
                     name: markers.map((m) => m.name),
-                    data: markers.map((m) => m.data),
+                    data: markers.map((m) => markerData(stringArray[m.name]!, m.data)),
                     startTime: markers.map((m) => m.start),
                     endTime: markers.map((m) => m.end),
                     stack: markers.map((m) => m.stack ?? null),

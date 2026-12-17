@@ -50,14 +50,10 @@
  * way. A grep for it finds 19 hits in `cli/` and **none** in `site/`, which
  * reads as "the page does not have this feature" and is false.
  *
- * It is not renamed here, and the reason is a hard boundary rather than
- * reluctance. `isRetry` is set inside `WORKER_CODE` in `site/try.ts` — a
- * `String.raw` block carried verbatim from `old/try.html:862`, which that file
- * documents as untouched precisely so bundling cannot alter marker semantics.
- * The field then crosses a `postMessage` boundary into the page. Renaming it
- * means editing the verbatim block, which is a behaviour risk on the profile
- * parser taken for a vocabulary win. The table above is the cheap half of the
- * fix: a reader who greps either spelling now finds the other.
+ * It is not renamed here. `isRetry` is set by the page's profile worker
+ * (`site/try-profile-worker.ts`), as `old/try.html:862` set it, and crosses a
+ * `postMessage` boundary into the page. The table above is the cheap half of
+ * the fix: a reader who greps either spelling now finds the other.
  *
  * Note the third confusion the names invite and that neither side has: the
  * job-level retry, Taskcluster's `runs/<n>`, is `retryId`, and it is a
@@ -76,10 +72,17 @@ import { FAILED_JOB_RESULTS } from '../sources/treeherder.ts';
  * this tooling can extract per-test timings from. A reftest job is a test job
  * in every ordinary sense and is not in here, because its profile has no `Test`
  * markers to parse. Both consumers say so in their own words: the page's empty
- * state names these two harnesses in its caveat, and the CLI's header does the
+ * state names these harnesses in its caveat, and the CLI's header does the
  * same.
+ *
+ * A wpt job name says `web-platform-tests`, never `wpt`, and a wpt reftest is
+ * read like any test: see `lib/model/run-status.ts`.
  */
-export const SUPPORTED_HARNESSES: readonly string[] = ['mochitest', 'xpcshell'];
+export const SUPPORTED_HARNESSES: readonly string[] = [
+    'mochitest',
+    'xpcshell',
+    'web-platform-tests',
+];
 
 /**
  * Job kinds that run a supported harness without naming it.
@@ -102,9 +105,8 @@ export const SUPPORTED_HARNESSES: readonly string[] = ['mochitest', 'xpcshell'];
  *
  * `test-verify-wpt` is **not** here, and is why this is a list of prefixes read
  * longest-first rather than a `test-verify` prefix test. It is the wpt harness
- * (`taskcluster/kinds/web-platform-tests/kind.yml:966`), whose profile has no
- * `Test` markers — the same line `SUPPORTED_HARNESSES` draws for
- * `test-linux2404-64/opt-web-platform-tests-2`.
+ * (`taskcluster/kinds/web-platform-tests/kind.yml`), repeating each test in ways
+ * the status rule has not been checked against.
  */
 const VERIFY_JOB_KINDS: readonly { prefix: string; parseable: boolean }[] = [
     { prefix: 'test-verify-wpt', parseable: false },
@@ -152,12 +154,11 @@ export function isTestJob(jobName: string): boolean {
  * `fail-if` that *passed* means the annotation is now wrong, which is a thing
  * the push broke and a thing someone has to go and fix — so it ranks alongside
  * the failures. Note the asymmetry with `EXPECTED-FAIL`, which the profile
- * parser produces for a `FAIL` marker coloured green and which is **not** here:
+ * parser gives a failure that was expected and which is **not** here:
  * an annotation that fired as intended is not news.
  *
- * `ERROR` is here too. The parser emits it for a `Test` marker whose status is
- * literally `ERROR`, which mochitest uses for a harness-level problem inside a
- * test's range.
+ * `ERROR` is here too, though the parser gives none: a run that ends `ERROR`
+ * when that was not expected reads `FAIL`.
  *
  * Deliberately *not* `classifyStatus`'s `isFail`. `lib/model/status.ts` answers
  * "did this run reach a failing verdict" for the published aggregates, where
@@ -177,8 +178,8 @@ export const FAILURE_STATUSES: ReadonlySet<string> = new Set([
 /**
  * The status with any `-PARALLEL`/`-SEQUENTIAL` phase suffix removed.
  *
- * The profile parser appends the suffix for the four statuses it can place in
- * the parallel range (`old/try.html:979`), so `FAIL-PARALLEL` and `FAIL` are the
+ * The profile parser appends the suffix to a `PASS`, a `FAIL` and a `TIMEOUT`
+ * of a job that has a parallel phase, so `FAIL-PARALLEL` and `FAIL` are the
  * same verdict in a different phase. Everything that asks *what happened*
  * strips it; only the detail rows keep it.
  */

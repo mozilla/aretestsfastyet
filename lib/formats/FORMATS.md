@@ -450,6 +450,81 @@ mochitest daily files would exceed 2 GB of heap.
   of kinds.
 - **`totalBuckets` is 64** in all 128 bucket files.
 
+## web-platform-tests
+
+**Measured on files that are not published yet.** The generator's wpt support
+is in review, so there is no `wpt-timings` index to sweep: everything in this
+section comes from running the patched `testing/timings/fetch-test-data.js` on
+real pushes, and validating what it wrote with `tools/validate/` (`--file`). The
+figures are from one mozilla-central push, `c28bf988c1c6` of 2026-11-23, with
+1,826 wpt jobs of which 1,753 had a usable profile. Re-run the sweep with `wpt`
+added to it once the nightly task exists, and correct what follows.
+
+### The timing families are the same families
+
+`wpt-{date}.json`, `wpt-issues.json`, `wpt-XX.json`, `wpt-stats.json`,
+`-resources.json` and `-errors.json` have the layout of the other two
+harnesses' files. What differs is in the values:
+
+- **A test path is a repository path that keeps the variant of the test**:
+  `testing/web-platform/tests/close-watcher/basic.html?dialog`. 9,383 of the
+  77,866 tests of the push have one. `tables.testNames` holds the variant, and a
+  variant can contain a `/` (`foo.html?url=/common/bar.html`), so a path splits
+  into directory and name at the last `/` *before* the `?` or `#`. Joining the
+  two back is unchanged. `lib/model/wpt-path.ts` has the rules.
+- **A test can have any extension**: `.html` 61,757, `.xht` 7,515, `.svg` 732,
+  `.py` 544 (wdspec), `.htm` 458, `.xml` 335, `.xhtml` 305, `.js` 59.
+- **No test had a `null` component.** A test generated from a script takes the
+  component of the script, and one the component map does not know takes the
+  one most files of its directory have.
+- **Seven statuses**, none with a `-PARALLEL`/`-SEQUENTIAL` suffix:
+
+  | status | runs |
+  | --- | --- |
+  | `PASS` | 1,569,654 |
+  | `SKIP` | 936,990 |
+  | `EXPECTED-FAIL` | 151,343 |
+  | `FAIL` | 3,013 |
+  | `TIMEOUT` | 491 |
+  | `CRASH` | 9 |
+  | `UNEXPECTED-PASS` | 1 |
+
+  `UNEXPECTED-PASS` is the one the other harnesses' files did not have. The
+  rule that gives a run its status is not wpt's own: the generator reads every
+  harness with it, and `lib/model/run-status.ts` is the same rule for the
+  profiles of a try push. The `SKIP` count was measured before the next point
+  held.
+- **A `SKIP` with no message is not recorded, for any harness.** wpt jobs are
+  split by implementation status: the `backlog` jobs run only the tests whose
+  metadata says `implementation-status: backlog`, the others leave those out,
+  and each reports what it leaves out as a `SKIP` that gives no reason.
+  Measured on the Linux jobs of 2026-11-22 (225 jobs, 151,836 skipped runs):
+  135,910 were in backlog jobs, where 97 to 99% of the test markers are skips,
+  8,252 were backlog tests in the other jobs, and 7,674 were anything else —
+  2,066 tests that no job ran, in `webgpu`, `webnn` and the like. None of them
+  gives a reason, so the generator leaves them out. A `SKIP` that is recorded
+  has the reason as its message: a test the job cannot run
+  (`Executor does not support jsshell`), and a test its metadata disables once
+  wptrunner logs why (`disabled: <bug link>`). In 28 wpt profiles of
+  mozilla-central push `acc57464c966` of 2026-12-08, 185,838 skips gave no
+  reason and 38 did, all of the first kind.
+- **`FAIL` covers more than a failed test.** A testharness.js test ends `OK`
+  whenever it ran to completion and its subtests decide. The status of a run
+  comes from the result of the test and from the results logged for it during
+  the run or after it (subtests, assertions), compared to what was expected:
+  `FAIL` when a logged result is an unexpected failure, `UNEXPECTED-PASS` when
+  the only unexpected ones are passes. The message of a `FAIL` is the one of
+  the first result that failed (its name, the subtest, when it has none), or
+  else the one of the test. A known intermittent failure is unexpected only
+  when a pass is expected first (`[PASS, FAIL]`, not `[TIMEOUT, FAIL]`), and a
+  known intermittent pass never is. Profiles from before bug 2097717 do not say
+  what was expected: there, a known intermittent result of a subtest is not
+  counted, and a known intermittent `ERROR`, `CRASH` or `TIMEOUT` of a test is
+  a failure. `JSON_FORMAT.md` has the rule, under "Statuses".
+- **`stats.json` has `flavors`**, as mochitest's does, keyed by test type:
+  `testharness` (jobs with no type in their name), `reftest`, `print-reftest`,
+  `crashtest`, `wdspec`, `webgpu`, `webcodecs`, `webrtc`, `canvas`, `eme`, `aam`.
+
 ## How this was measured
 
 `tools/validate/` walks a whole file asserting every field's presence and type,

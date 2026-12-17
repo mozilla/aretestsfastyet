@@ -64,6 +64,7 @@
  */
 
 import { extractPlatform } from '../lib/model/job-name.ts';
+import { splitTestPath } from '../lib/model/wpt-path.ts';
 import {
     FAILURE_STATUSES,
     type RunOutcomes,
@@ -89,9 +90,9 @@ import {
 /**
  * One execution of one test, as the profile worker extracts it.
  *
- * The shape `site/try-worker.ts` posts back, plus the three fields the main
- * thread stamps on afterwards (`jobName`, `taskId`, `retryId`) and the two the
- * intermittency pass adds (`intermittent`, `passedOnRetry`).
+ * The shape `site/try-profile-worker.ts` posts back, the job's `jobName`,
+ * `taskId` and `retryId` included, plus the two fields the intermittency pass
+ * adds (`intermittent`, `passedOnRetry`).
  *
  * Deliberately a plain interface rather than a class: it crosses a
  * `postMessage` boundary, so it has to be structured-cloneable, and every
@@ -103,9 +104,9 @@ export interface Timing {
     /** `FAIL`, `TIMEOUT-PARALLEL`, `CRASH`, `UNEXPECTED-PASS`, `PASS`, … */
     status: string;
     timestamp: number;
-    /** Every `TestStatus` message inside this test's marker range. */
+    /** What the status lines of the run say, failures first. */
     allMessages: TimingMessage[];
-    /** The first of `allMessages`, or the `Test` marker's own message. */
+    /** For a failure what failed first, otherwise the `Test` marker's own message. */
     message?: string | undefined;
     crashSignature?: string | undefined;
     minidump?: string | undefined;
@@ -115,9 +116,9 @@ export interface Timing {
      * `cli/commands/try.ts` calls this same field `isRerun`, and the flag below
      * `passedOnRerun` — which is the name `lib/model/execution.ts` owns and the
      * one this repository has settled on. The spelling here is `retry` because
-     * it is set inside `WORKER_CODE`, carried verbatim from `old/try.html`. See
-     * the table in `lib/model/try-jobs.ts`: a grep for one spelling finding
-     * nothing on the other side is how the `--all-jobs` defect survived.
+     * the profile worker sets it so, as `old/try.html` did. See the table in
+     * `lib/model/try-jobs.ts`: a grep for one spelling finding nothing on the
+     * other side is how the `--all-jobs` defect survived.
      */
     isRetry?: boolean | undefined;
     jobName: string;
@@ -130,7 +131,7 @@ export interface Timing {
     passedOnRetry?: boolean | undefined;
 }
 
-/** One logged failure line inside a test's marker range. */
+/** One status line of a run: its message, or the subtest it is the result of. */
 export interface TimingMessage {
     message: string;
     status?: string | undefined;
@@ -892,9 +893,10 @@ export function coversAll(values: readonly string[], global: ReadonlySet<string>
  * phone, where the full path would take two or three lines.
  */
 export function abbreviatePath(path: string): { dirs: string; file: string } {
-    const parts = path.split('/');
-    const file = parts.pop()!;
-    return { dirs: parts.map((dir) => `${dir.slice(0, 1)}/`).join(''), file };
+    // Not at the last `/`: a wpt variant can hold one.
+    const { directory, name } = splitTestPath(path);
+    const parts = directory === '' ? [] : directory.split('/');
+    return { dirs: parts.map((dir) => `${dir.slice(0, 1)}/`).join(''), file: name };
 }
 
 // --- the run-count tooltip ------------------------------------------------
@@ -1262,10 +1264,8 @@ export function visibleUnblamedGroups(
  * an assertion line — the profiler icon is shown instead — so this predicate is
  * doing two jobs: finding the profile, and suppressing the line.
  *
- * `lib/links.ts` has `uploadedProfileName`, which is the same regex. Not
- * imported, because the page needs it in the *worker* too and the worker's
- * bundle should not pull in the link builders; see `site/try-worker.ts`.
- * Both accept `.json` and `.json.gz`, and a change to one is a change to the
+ * `lib/links.ts` has `uploadedProfileName`, which is the same regex. Both
+ * accept `.json` and `.json.gz`, and a change to one is a change to the
  * other — `lib/links.ts` explains why the `.gz` branch is load-bearing.
  */
 export function extractUploadedProfileName(message: string | null | undefined): string | null {
@@ -1367,7 +1367,8 @@ export function noFailuresText(options: {
     noTestFailuresAtAll: boolean;
     otherFailedJobCount: number;
 }): NoFailuresText {
-    const harnesses = SUPPORTED_HARNESSES.join(' and ');
+    // "mochitest, xpcshell and web-platform-tests": a list read aloud.
+    const harnesses = [SUPPORTED_HARNESSES.slice(0, -1).join(', '), SUPPORTED_HARNESSES.at(-1)].join(' and ');
     const verdict = options.noTestFailuresAtAll ? 'No test failures' : 'No permanent failures';
     const others = options.otherFailedJobCount;
     if (others > 0) {

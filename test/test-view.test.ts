@@ -35,8 +35,14 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { type BucketFile, decodeBucket } from '../lib/formats/buckets.ts';
+import {
+    type BucketFile,
+    bucketFileSuffix,
+    bucketIndexForPath,
+    decodeBucket,
+} from '../lib/formats/buckets.ts';
 import type { DecodedTimingFile } from '../lib/formats/decode.ts';
+import { decodeIssues } from '../lib/formats/issues.ts';
 import { detectHarness } from '../lib/model/harness.ts';
 import { coverageOf } from '../lib/query/coverage.ts';
 import { computeTestStats } from '../lib/query/test-stats.ts';
@@ -61,6 +67,7 @@ import {
     computePercentile,
     dailyRates,
     dateOfDay,
+    datedRuns,
     displayPlatformOf,
     displayVariantOf,
     emptyOutcomes,
@@ -76,8 +83,11 @@ import {
     runtimeTitleFor,
     splitCellKey,
     summaryStats,
+    testNameOf,
+    testPathSegments,
     variantLabel,
 } from '../site/test-view.ts';
+import { issuesFromBucket } from './wpt-fixture.ts';
 
 const FIXTURES = new URL('./fixtures/', import.meta.url);
 
@@ -140,6 +150,7 @@ test('detectHarness follows every branch of the shared rule', () => {
     // xpcshell runs only `.js`: markup is mochitest whatever the prefix.
     assert.equal(detectHarness('some/dir/browser_foo.html'), 'mochitest');
     assert.equal(detectHarness('toolkit/content/tests/chrome/test_menupopup_scroll_amount.xhtml'), 'mochitest');
+    assert.equal(detectHarness('dom/base/test/test_treewalker_nextsibling.xml'), 'mochitest');
     assert.equal(detectHarness('no_prefix_at_all.js'), 'xpcshell');
     // No slash at all: `split('/').pop()` gives the whole string.
     assert.equal(detectHarness('browser_x.js'), 'mochitest');
@@ -272,19 +283,22 @@ test('outcomeSignature separates absent from skip-only from ran', () => {
     assert.equal(outcomeSignature(emptyOutcomes()), 'absent');
     assert.equal(outcomeSignature({ ...emptyOutcomes(), skips: 9 }), 'skip');
     assert.equal(outcomeSignature({ ...emptyOutcomes(), passes: 1 }), 'p');
-    assert.equal(outcomeSignature({ passes: 1, failures: 1, timeouts: 0, crashes: 0, skips: 0 }), 'pf');
-    assert.equal(outcomeSignature({ passes: 3, failures: 2, timeouts: 1, crashes: 4, skips: 7 }), 'pftc');
+    // Failing as annotated is not passing: the two do not collapse into one row.
+    assert.equal(outcomeSignature({ ...emptyOutcomes(), passes: 2, expectedFails: 2 }), 'x');
+    assert.equal(outcomeSignature({ ...emptyOutcomes(), passes: 3, expectedFails: 2 }), 'px');
+    assert.equal(outcomeSignature({ passes: 1, expectedFails: 0, failures: 1, timeouts: 0, crashes: 0, skips: 0 }), 'pf');
+    assert.equal(outcomeSignature({ passes: 3, expectedFails: 0, failures: 2, timeouts: 1, crashes: 4, skips: 7 }), 'pftc');
     // Deliberately rate-blind: 1 failure in 10 and 9 in 10 are the same
     // signature, because the question is "does merging hide a difference a
     // reader needs", not "are the rates equal".
     assert.equal(
-        outcomeSignature({ passes: 9, failures: 1, timeouts: 0, crashes: 0, skips: 0 }),
-        outcomeSignature({ passes: 1, failures: 9, timeouts: 0, crashes: 0, skips: 0 })
+        outcomeSignature({ passes: 9, expectedFails: 0, failures: 1, timeouts: 0, crashes: 0, skips: 0 }),
+        outcomeSignature({ passes: 1, expectedFails: 0, failures: 9, timeouts: 0, crashes: 0, skips: 0 })
     );
 });
 
 test('a variant collapses only when its outcomes match the base everywhere', () => {
-    const base: Outcomes = { passes: 100, failures: 0, timeouts: 0, crashes: 0, skips: 0 };
+    const base: Outcomes = { passes: 100, expectedFails: 0, failures: 0, timeouts: 0, crashes: 0, skips: 0 };
     const config = (jobName: string, o: Outcomes) => ({
         jobName,
         state: 'ok' as const,
@@ -313,6 +327,7 @@ test('a variant collapses only when its outcomes match the base everywhere', () 
         config('test-windows11-64-25h2/opt-mochitest', base),
         config('test-windows11-64-25h2/opt-mochitest-msix', {
             passes: 0,
+            expectedFails: 0,
             failures: 40,
             timeouts: 0,
             crashes: 0,
@@ -948,10 +963,8 @@ test('several skip reasons are listed by count descending', () => {
     );
 });
 
-test('EXPECTED-FAIL is counted as a pass in a cell, matching the old page', () => {
-    // `lib/model/status.ts` splits `expected-fail` out on purpose; the page
-    // folds it into passes (`old/test.html:2625` lists it among the non-failures).
-    // Keeping the page's meaning is what makes every badge percentage match.
+test('EXPECTED-FAIL counts as a pass in a cell, and has a badge of its own', () => {
+    // In `passes`, as on the old page (`old/test.html:2625`), so the percentages match.
     const configs = [
         {
             jobName: 'test-linux2404-64/opt-xpcshell',
@@ -969,7 +982,65 @@ test('EXPECTED-FAIL is counted as a pass in a cell, matching the old page', () =
     ];
     const cell = buildJobTable(configs, computeDisplayMappings(configs)).rows[0]!.cells[0]!;
     assert.equal(cell.outcomes!.passes, 10, 'the 4 expected failures are in the pass bucket');
-    assert.equal(cell.badges[0]!.tooltip, '10 runs');
+    assert.deepEqual(
+        cell.badges.map(({ kind, label, tooltip }) => ({ kind, label, tooltip })),
+        [
+            { kind: 'pass', label: 'PASS', tooltip: '6 runs' },
+            { kind: 'expected-fail', label: 'EXPECTED FAIL', tooltip: '4 expected failures' },
+        ]
+    );
+    assert.equal(cell.noHover, true);
+
+    // A test that only ever fails as annotated shows no PASS at all.
+    const onlyExpected = [{ ...configs[0]!, passCount: 0, expectedFailCount: 10 }];
+    const expectedCell = buildJobTable(onlyExpected, computeDisplayMappings(onlyExpected)).rows[0]!.cells[0]!;
+    assert.deepEqual(
+        expectedCell.badges.map(({ kind, tooltip }) => ({ kind, tooltip })),
+        [{ kind: 'expected-fail', tooltip: '10 expected failures' }]
+    );
+
+    // With a real failure, the fail badge keeps its percentage of every run.
+    const failing = [{ ...configs[0]!, runCount: 12, failCount: 2 }];
+    const failingCell = buildJobTable(failing, computeDisplayMappings(failing)).rows[0]!.cells[0]!;
+    assert.deepEqual(
+        failingCell.badges.map(({ kind, percentText, tooltip }) => ({ kind, percentText, tooltip })),
+        [
+            {
+                kind: 'fail',
+                percentText: '16.7%',
+                tooltip: '2 failures\n6 passes\n4 expected failures\n12 total runs',
+            },
+        ]
+    );
+});
+
+test('a day filter shows the expected-failure badge on the days it applies', () => {
+    const cell = {
+        variant: 'v',
+        platform: 'p',
+        key: 'v|p',
+        outcomes: { passes: 6, expectedFails: 2, failures: 0, timeouts: 0, crashes: 0, skips: 0 },
+        badges: [
+            { kind: 'pass' as const, label: 'PASS', percentText: null, tooltip: '4 runs' },
+            { kind: 'expected-fail' as const, label: 'EXPECTED FAIL', percentText: null, tooltip: '2 expected failures' },
+        ],
+        hasPassPrefixLayer: false,
+        noHover: true,
+    };
+    const matrix = [
+        new Map([['v|p', { passes: 4, expectedFails: 0, failures: 0, timeouts: 0, crashes: 0, skips: 0 }]]),
+        new Map([['v|p', { passes: 2, expectedFails: 2, failures: 0, timeouts: 0, crashes: 0, skips: 0 }]]),
+    ];
+    const passDay = filteredCell(cell, matrix, new Set([0]));
+    assert.equal(passDay.badges.get('pass')!.visible, true);
+    assert.equal(passDay.badges.get('expected-fail')!.visible, false);
+    const expectedDay = filteredCell(cell, matrix, new Set([1]));
+    assert.equal(expectedDay.badges.get('pass')!.visible, false);
+    assert.deepEqual(expectedDay.badges.get('expected-fail'), {
+        visible: true,
+        percentText: null,
+        tooltip: '2 expected failures',
+    });
 });
 
 // --- daily rates and the chart -------------------------------------------
@@ -1325,7 +1396,7 @@ test('a day filter leaving only passes shows the PASS overlay, if the cell has o
         variant: 'v',
         platform: 'p',
         key: 'v|p',
-        outcomes: { passes: 10, failures: 2, timeouts: 0, crashes: 0, skips: 0 },
+        outcomes: { passes: 10, expectedFails: 0, failures: 2, timeouts: 0, crashes: 0, skips: 0 },
         badges: [
             { kind: 'fail' as const, label: 'FAIL', percentText: '16.7%', tooltip: 't' },
         ],
@@ -1334,8 +1405,8 @@ test('a day filter leaving only passes shows the PASS overlay, if the cell has o
     };
     // Day 0 has passes only; day 1 has the failures.
     const matrix = [
-        new Map([['v|p', { passes: 10, failures: 0, timeouts: 0, crashes: 0, skips: 0 }]]),
-        new Map([['v|p', { passes: 0, failures: 2, timeouts: 0, crashes: 0, skips: 0 }]]),
+        new Map([['v|p', { passes: 10, expectedFails: 0, failures: 0, timeouts: 0, crashes: 0, skips: 0 }]]),
+        new Map([['v|p', { passes: 0, expectedFails: 0, failures: 2, timeouts: 0, crashes: 0, skips: 0 }]]),
     ];
 
     const passOnly = filteredCell(withIssues, matrix, new Set([0]));
@@ -1638,6 +1709,13 @@ test('a variant label drops the harness the page header already names', () => {
     assert.equal(variantLabel('opt-xpcshell', 'mochitest'), 'opt-xpcshell');
     assert.equal(variantLabel('opt-test-verify', 'mochitest'), 'opt-test-verify');
     assert.equal(variantLabel('xpcshell', 'xpcshell'), 'xpcshell');
+    // A wpt job says `web-platform-tests`, three words of its own.
+    assert.equal(variantLabel('debug-web-platform-tests-nofis', 'wpt'), 'debug nofis');
+    assert.equal(variantLabel('opt-web-platform-tests', 'wpt'), 'opt');
+    assert.equal(variantLabel('opt-web-platform-tests-backlog', 'wpt'), 'opt backlog');
+    assert.equal(variantLabel('asan-web-platform-tests-reftest', 'wpt'), 'asan reftest');
+    assert.equal(variantLabel('opt-web-platform', 'wpt'), 'opt-web-platform');
+    assert.equal(variantLabel('opt-wpt', 'wpt'), 'opt-wpt');
     // The runtime title and the filter notice use the same label.
     assert.equal(
         runtimeTitleFor(new Set(['opt-mochitest-plain|linux-64']), 'mochitest'),
@@ -1942,7 +2020,7 @@ test('a day filter distinguishes "nothing ran" from "only skipped"', () => {
         variant: 'v',
         platform: 'p',
         key: 'v|p',
-        outcomes: { passes: 4, failures: 0, timeouts: 0, crashes: 0, skips: 3 },
+        outcomes: { passes: 4, expectedFails: 0, failures: 0, timeouts: 0, crashes: 0, skips: 3 },
         badges: [
             { kind: 'pass' as const, label: 'PASS', percentText: null, tooltip: '4 runs' },
             { kind: 'skip' as const, label: 'SKIP', percentText: null, tooltip: '3 skips' },
@@ -1952,9 +2030,9 @@ test('a day filter distinguishes "nothing ran" from "only skipped"', () => {
     };
     const matrix = [
         // Day 0: ran.
-        new Map([['v|p', { passes: 4, failures: 0, timeouts: 0, crashes: 0, skips: 0 }]]),
+        new Map([['v|p', { passes: 4, expectedFails: 0, failures: 0, timeouts: 0, crashes: 0, skips: 0 }]]),
         // Day 1: scheduled and skipped — NOT the same as absent.
-        new Map([['v|p', { passes: 0, failures: 0, timeouts: 0, crashes: 0, skips: 3 }]]),
+        new Map([['v|p', { passes: 0, expectedFails: 0, failures: 0, timeouts: 0, crashes: 0, skips: 3 }]]),
         // Day 2: nothing at all.
         new Map<string, Outcomes>(),
     ];
@@ -2341,4 +2419,126 @@ test('the synthetic placeholders are the exact strings the old page used', () =>
         'Failure details not recorded (likely Android or platform logging issue)'
     );
     assert.equal(CRASH_NO_SIGNATURE, 'Crash signature not recorded');
+});
+
+// --- web-platform-tests ---------------------------------------------------
+
+const WPT = fixture('wpt-00.json');
+
+const COOP_TEST = 'testing/web-platform/tests/html/cross-origin-opener-policy/resource-popup.https.html';
+
+test('a wpt test keeps its variant in its name, and its folders stop before it', () => {
+    const directory = 'testing/web-platform/tests/html/cross-origin-opener-policy';
+    // `split('/').pop()` gives `bar.html`, `b` and `e` for the last three.
+    const variants = ['', '?dialog', '?url=/common/bar.html', '#/a/b', '?a=1&b=/c/#d/e'];
+    for (const variant of variants) {
+        const path = `${directory}/resource-popup.https.html${variant}`;
+        assert.equal(testNameOf(path), `resource-popup.https.html${variant}`);
+        const segments = testPathSegments(path);
+        assert.equal(segments.name, `resource-popup.https.html${variant}`);
+        assert.deepEqual(
+            segments.folders.map((folder) => folder.name),
+            ['testing', 'web-platform', 'tests', 'html', 'cross-origin-opener-policy'],
+            path
+        );
+        assert.equal(segments.folders[1]!.path, 'testing/web-platform');
+        assert.equal(segments.folders.at(-1)!.path, directory);
+    }
+
+    assert.equal(testNameOf('dom/base/test/test_foo.html'), 'test_foo.html');
+    assert.deepEqual(testPathSegments('dom/base/test/test_foo.html'), {
+        folders: [
+            { name: 'dom', path: 'dom' },
+            { name: 'base', path: 'dom/base' },
+            { name: 'test', path: 'dom/base/test' },
+        ],
+        name: 'test_foo.html',
+    });
+    assert.deepEqual(testPathSegments('test_foo.js'), { folders: [], name: 'test_foo.js' });
+});
+
+test('buildTestView names a wpt test with its variant, and links its source file', () => {
+    // One test renamed to carry a variant: the fixture has none.
+    const variant = '?url=/common/blank.html&x=1#frag';
+    const raw = structuredClone(WPT);
+    const nameId = raw.tables.testNames.indexOf('resource-popup.https.html');
+    assert.notEqual(nameId, -1);
+    raw.tables.testNames[nameId] = `resource-popup.https.html${variant}`;
+
+    const path = `${COOP_TEST}${variant}`;
+    const file = decodeBucket(raw);
+    const identity = file.findTest(path);
+    assert.notEqual(identity, null, 'the decoder joins directory and name back to the path');
+    const view = buildTestView(file, {
+        testId: identity!.testId,
+        testPath: path,
+        component: identity!.component,
+        harness: detectHarness(path),
+        stats: computeTestStats(file, identity!.testId),
+        metadata: { days: 2, startTime: raw.metadata.startTime },
+    });
+
+    assert.equal(view.harness, 'wpt');
+    assert.equal(view.testName, `resource-popup.https.html${variant}`);
+    assert.equal(view.documentTitle, `resource-popup.https.html${variant} - Test Info`);
+    // The file, without the variant: Searchfox has no page for a variant.
+    assert.equal(view.searchfoxUrl, `https://searchfox.org/mozilla-central/source/${COOP_TEST}`);
+    assert.equal(view.stats.runCount, 8);
+    assert.equal(view.stats.timeoutCount, 2);
+});
+
+test('every wpt fixture test is found under the wpt harness, in the bucket its path hashes to', () => {
+    const file = decoded(WPT);
+    assert.equal(file.testCount, 12);
+    for (let testId = 0; testId < file.testCount; testId++) {
+        const { fullPath } = file.testAt(testId);
+        // Most end in `.html`: by filename alone they would be mochitests.
+        assert.equal(detectHarness(fullPath), 'wpt', fullPath);
+        const suffix = bucketFileSuffix(bucketIndexForPath(fullPath));
+        assert.equal(`${detectHarness(fullPath)}-${suffix}.json`, 'wpt-00.json', fullPath);
+
+        const view = buildTestView(file, {
+            testId,
+            testPath: fullPath,
+            component: null,
+            harness: 'wpt',
+            stats: computeTestStats(file, testId),
+            metadata: { days: 2, startTime: WPT.metadata.startTime },
+        });
+        assert.equal(`${file.testAt(testId).directory}/${view.testName}`, fullPath);
+        assert.ok(view.jobTable.rows.length > 0, fullPath);
+    }
+});
+
+test('runs are newest first and dated once a day, and a run without a day goes last', () => {
+    const lines = datedRuns([
+        { date: '2026-11-21', id: 'a' },
+        { date: null, id: 'b' },
+        { date: '2026-11-22', id: 'c' },
+        { date: '2026-11-22', id: 'd' },
+        { date: '2026-11-21', id: 'e' },
+    ]);
+    assert.deepEqual(
+        lines.map((line) => [line.id, line.dateLabel]),
+        [
+            ['c', '2026-11-22'],
+            ['d', ''],
+            ['a', '2026-11-21'],
+            ['e', ''],
+            ['b', ''],
+        ]
+    );
+});
+
+test('the issues file made from the bucket counts the runs the bucket has', () => {
+    const issues = decodeIssues(issuesFromBucket(WPT));
+    const bucket = decoded(WPT);
+    for (let testId = 0; testId < bucket.testCount; testId++) {
+        const { fullPath } = bucket.testAt(testId);
+        assert.deepEqual(
+            computeTestStats(issues, issues.findTest(fullPath)!.testId),
+            { ...computeTestStats(bucket, testId), family: 'issues' },
+            fullPath
+        );
+    }
 });

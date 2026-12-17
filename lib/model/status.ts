@@ -97,8 +97,10 @@ export type ExecutionMode = 'parallel' | 'sequential';
  * can assert the classifier's answer for each of the twelve, and so a reader
  * can see what the data actually contains without opening `FORMATS.md`.
  *
- * The `-PARALLEL`/`-SEQUENTIAL` variants are xpcshell-only; mochitest emits
- * only the six unsuffixed ones.
+ * The `-PARALLEL`/`-SEQUENTIAL` variants are xpcshell-only: no other job has a
+ * parallel phase.
+ * `UNEXPECTED-PASS` was seen in the wpt files only. The generator gives it for
+ * any harness.
  */
 export const OBSERVED_STATUSES = [
     'PASS',
@@ -113,6 +115,7 @@ export const OBSERVED_STATUSES = [
     'CRASH',
     'SKIP',
     'EXPECTED-FAIL',
+    'UNEXPECTED-PASS',
 ] as const;
 
 /**
@@ -157,6 +160,8 @@ function classifyBase(base: string): StatusKind {
         case 'OK':
             return 'pass';
         case 'FAIL':
+        // A pass where a failure is expected turns the job orange too.
+        case 'UNEXPECTED-PASS':
             return 'fail';
         case 'TIMEOUT':
             return 'timeout';

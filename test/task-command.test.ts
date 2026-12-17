@@ -39,6 +39,7 @@ import { MESSAGE_CAP, messageLines } from '../cli/format/failure-lines.ts';
 import { captureStreams } from '../cli/context.ts';
 import { diskCache } from '../cli/cache.ts';
 import { run } from '../cli/main.ts';
+import { statusLineData, testMarkerData } from './profile-markers.ts';
 
 const PROFILE_PATH = 'public/profile_run-task-resource-usage.json';
 
@@ -84,7 +85,11 @@ function profileWith(
                                     record[key] = entry[key];
                                 }
                             }
-                            return record;
+                            // What was expected, when the entry does not say.
+                            if (entry.type === 'Test') {
+                                return testMarkerData(record);
+                            }
+                            return entry.type === 'TestStatus' ? statusLineData('FAIL', record) : record;
                         }),
                         startTime: entries.map((entry) => entry.start),
                         endTime: entries.map((entry) => entry.end),

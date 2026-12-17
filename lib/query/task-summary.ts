@@ -140,7 +140,7 @@ export function taskIdentity(definition: TaskDefinition): TaskIdentity {
  *
  * The one test of "failed then passed on retry", shared by `summarize`'s
  * `passedOnRerun` and `task.html`'s outcome counts so the two cannot disagree
- * on a test whose retry ended `OK` or `EXPECTED-FAIL` — neither counts.
+ * on a test whose retry ended `EXPECTED-FAIL`, which does not count.
  */
 export function isRetryRescue(timing: TestTiming): boolean {
     return timing.isRerun && timing.status.startsWith('PASS');
