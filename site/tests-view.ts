@@ -1145,7 +1145,7 @@ export function parseRange(state: UrlState): DateRange | null {
 }
 
 /** Whether a hash value is a `YYYY-MM-DD` date rather than an old index. */
-function isDateString(value: string): boolean {
+export function isDateString(value: string): boolean {
     return /^\d{4}-\d{2}-\d{2}$/.test(value);
 }
 

@@ -134,7 +134,7 @@
  */
 
 import { bucketFileSuffix, bucketIndexForPath, decodeBucket } from '../lib/formats/buckets.ts';
-import type { BucketFile } from '../lib/formats/buckets.ts';
+import type { BucketFile, BucketMetadata } from '../lib/formats/buckets.ts';
 import type { DecodedTimingFile } from '../lib/formats/decode.ts';
 import { parseTaskId } from '../lib/formats/tables.ts';
 import { resourceUsageProfileUrl } from '../lib/links.ts';
@@ -153,7 +153,7 @@ import { computeTestStats } from '../lib/query/test-stats.ts';
 import { el } from './drilldown-render.ts';
 import { copyToClipboard, taskPageUrl } from './test-link.ts';
 // The `tests.html` URL builders, from the page that owns that URL shape.
-import { folderPageUrl } from './tests-view.ts';
+import { folderPageUrl, shiftDate } from './tests-view.ts';
 import { type ChartColour, CHART_COLOURS } from './chart-colours.ts';
 import {
     type CellBadge,
@@ -184,7 +184,10 @@ import {
     filteredCell,
     formatCount,
     issueFilterNotice,
+    newerPushdate,
+    parsePushdate,
     runtimeTitleFor,
+    trimEdgeDays,
     variantLabel,
 } from './test-view.ts';
 
@@ -2457,6 +2460,58 @@ function showSearchForm(options: { initialValue?: string; preloadedTests?: strin
         });
 }
 
+// --- the window links ----------------------------------------------------
+
+/** A link to this test at another pushdate, or at the latest run. */
+function windowLink(text: string, testPath: string, pushdate: string | null): HTMLElement {
+    const url = `test.html?test=${encodeURIComponent(testPath)}`;
+    return el('a', {
+        class: 'window-button',
+        text,
+        attrs: { href: withDevParams(pushdate === null ? url : `${url}&date=${pushdate}`) },
+    });
+}
+
+/**
+ * The link to the days before `firstDay`, the first day shown.
+ *
+ * The file ending on that day: it is trimmed off, so the window ends the day
+ * before.
+ */
+function olderLink(testPath: string, firstDay: string): HTMLElement {
+    return windowLink('← older days', testPath, firstDay);
+}
+
+/** The link to the days after `lastDay`, the last day shown. */
+function newerLink(testPath: string, lastDay: string): HTMLElement {
+    const today = new Date().toISOString().slice(0, 10);
+    return windowLink('newer days →', testPath, newerPushdate(lastDay, today));
+}
+
+/**
+ * Fetches a data file from the run at `pushdate`, or from the latest one.
+ *
+ * `null` when it is not published. Any other failure throws, so that a server
+ * error is not mistaken for missing data.
+ *
+ * About one nightly run in twenty is missing, never two in a row, so the next
+ * day's stands in. Not the previous one's, which would leave a day out between
+ * an older window and the one it was linked from.
+ */
+async function fetchRun(filename: string, pushdate: string | null): Promise<Response | null> {
+    const candidates = pushdate === null ? [undefined] : [pushdate, shiftDate(pushdate, 1)];
+    for (const candidate of candidates) {
+        const response = await fetchData(filename, candidate);
+        if (response.ok) {
+            return response;
+        }
+        if (response.status !== 404) {
+            throw new Error(`HTTP ${response.status}`);
+        }
+    }
+    return null;
+}
+
 // --- loading -------------------------------------------------------------
 
 /**
@@ -2475,9 +2530,14 @@ function showSearchForm(options: { initialValue?: string; preloadedTests?: strin
  * 5. **Otherwise the search form**, seeded with what was typed.
  *
  * Steps 3-4 are `resolveTest` in `lib/query/test-lookup.ts`.
+ *
+ * With `?date=`, the bucket comes from that day's run and a miss stops there:
+ * the test lists steps 4-5 search are the latest run's.
  */
 async function loadTestData(): Promise<void> {
-    const testPath = new URLSearchParams(window.location.search).get('test');
+    const search = new URLSearchParams(window.location.search);
+    const testPath = search.get('test');
+    const pushdate = parsePushdate(search);
     if (testPath === null || testPath === '') {
         showSearchForm();
         return;
@@ -2510,18 +2570,28 @@ async function loadTestData(): Promise<void> {
     );
     contentEl.style.display = 'block';
 
+    let metadata: BucketMetadata | null = null;
     try {
+        const isDefaultPage = pushdate === null; // When we have no `date` param
         const resolution = await resolveTest<BucketFile>(testPath, undefined, {
             async loadBucket(bucketHarness, path) {
                 const chunkHex = bucketFileSuffix(bucketIndexForPath(path));
-                const response = await fetchData(`${bucketHarness}-${chunkHex}.json`);
-                if (!response.ok) {
+                const response = await fetchRun(`${bucketHarness}-${chunkHex}.json`, pushdate);
+                if (response === null) {
                     return null;
                 }
                 const raw = (await response.json()) as BucketFile;
-                return { raw, decoded: decodeBucket(raw) };
+                const trimmed = trimEdgeDays(raw, decodeBucket(raw), {
+                    keepLastDay: isDefaultPage,
+                });
+                metadata = trimmed.raw.metadata;
+                return trimmed;
             },
-            loadAllTestPaths,
+            loadAllTestPaths:
+                // On an older page, a miss means the test did not run, not that
+                // its name is wrong: no need to download the test list to look
+                // for a match.
+                isDefaultPage ? loadAllTestPaths : async () => [],
             onStep: (message) => {
                 statusLine.textContent = message;
             },
@@ -2544,14 +2614,47 @@ async function loadTestData(): Promise<void> {
                 resolution.identity.testId,
                 resolution.testPath,
                 resolution.identity.component,
-                resolution.harness
+                resolution.harness,
+                pushdate
             );
+            return;
+        }
+
+        if (pushdate !== null) {
+            const read = metadata as BucketMetadata | null;
+            if (read === null) {
+                // No more result files: this is where paging back needs to end
+                statusLine.textContent = `No data published for ${pushdate}.`;
+                statusLine.append(newerLink(testPath, shiftDate(pushdate, -1)));
+            } else {
+                // We have a result file, but it doesn't contain that test.
+                // But maybe it didn't run only for this period, and older
+                // results will contain files will contain results for those
+                // tests.
+                statusLine.textContent = `This test did not run from ${read.startDate} to ${read.endDate}.`;
+                statusLine.append(
+                    olderLink(testPath, read.startDate),
+                    newerLink(testPath, read.endDate)
+                );
+            }
             return;
         }
 
         if (resolution.allTests !== null) {
             document.title = 'Test Info';
             showSearchForm({ initialValue: testPath, preloadedTests: resolution.allTests });
+            const read = metadata as BucketMetadata | null;
+            if (resolution.kind === 'unknown' && read !== null) {
+                contentEl.append(
+                    el('div', {
+                        class: 'status-line',
+                        children: [
+                            document.createTextNode('Not run in the last 21 days?'),
+                            olderLink(testPath, read.startDate),
+                        ],
+                    })
+                );
+            }
             return;
         }
         statusLine.textContent =
@@ -2579,7 +2682,8 @@ function render(
     testId: number,
     testPath: string,
     component: string | null,
-    harness: string
+    harness: string,
+    pushdate: string | null
 ): void {
     const stats = computeTestStats(file, testId);
     const view = buildTestView(file, {
@@ -2648,7 +2752,12 @@ function render(
     contentEl.replaceChildren();
     contentEl.append(renderHeader(testPath, harness, component));
     if (view.dateRangeText !== '') {
-        contentEl.append(el('div', { class: 'status-line', text: view.dateRangeText }));
+        const line = el('div', { class: 'status-line', text: view.dateRangeText });
+        line.append(olderLink(testPath, raw.metadata.startDate));
+        if (pushdate !== null) {
+            line.append(newerLink(testPath, raw.metadata.endDate));
+        }
+        contentEl.append(line);
     }
     contentEl.append(renderSummary(view.summary));
 
