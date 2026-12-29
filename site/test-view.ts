@@ -75,6 +75,7 @@
  * `npm run typecheck` on the root project.
  */
 
+import type { BucketFile, BucketMetadata } from '../lib/formats/buckets.ts';
 import { type DecodedTimingFile, type RunEntry } from '../lib/formats/decode.ts';
 import { formatDurationMs } from '../lib/model/duration.ts';
 import { extractPlatform } from '../lib/model/job-name.ts';
@@ -89,6 +90,90 @@ import {
     buildTestIssues,
 } from '../lib/query/test-issues.ts';
 import { type TestStats } from '../lib/query/test-stats.ts';
+import { WINDOW_DAYS, isDateString, shiftDate } from './tests-view.ts';
+
+const SECONDS_PER_DAY = 86400;
+
+// --- which published window to show --------------------------------------
+
+/** The file's dates, without the first day and optionally the last. */
+function trimDates(metadata: BucketMetadata, keepLastDay: boolean): BucketMetadata {
+    return {
+        ...metadata,
+        days: metadata.days - (keepLastDay ? 1 : 2),
+        // Dates are counted from here (`dateOfDay`), and `trimRuns` renumbers the
+        // days so that the second one becomes day 0.
+        startTime: metadata.startTime + SECONDS_PER_DAY,
+        startDate: shiftDate(metadata.startDate, 1),
+        endDate: keepLastDay ? metadata.endDate : shiftDate(metadata.endDate, -1),
+    };
+}
+
+/** The file's runs on the trimmed dates, renumbered so the first one is day 0. */
+function trimRuns(decoded: DecodedTimingFile, trimmed: BucketMetadata): DecodedTimingFile {
+    function* runsOfTest(testId: number): Generator<RunEntry> {
+        for (const entry of decoded.runsOfTest(testId)) {
+            if (entry.day === null) {
+                continue;
+            }
+            const day = entry.day - 1;
+            if (day >= 0 && day < trimmed.days) {
+                yield { ...entry, day };
+            }
+        }
+    }
+
+    function totalsByStatus(testId: number): Map<string, number> {
+        const totals = new Map<string, number>();
+        for (const { status, count } of runsOfTest(testId)) {
+            totals.set(status, (totals.get(status) ?? 0) + count);
+        }
+        return totals;
+    }
+
+    return {
+        ...decoded,
+        days: trimmed.days,
+        endDate: trimmed.endDate,
+        runsOfTest,
+        totalsByStatus,
+    };
+}
+
+/**
+ * A bucket without its incomplete edge days.
+ *
+ * A file misses some runs on its last day (jobs not finished when it was
+ * generated) and a few on its first (jobs filed under the day before). The
+ * last day is kept for the latest run, where no newer file has it.
+ */
+export function trimEdgeDays(
+    raw: BucketFile,
+    decoded: DecodedTimingFile,
+    options: { keepLastDay: boolean }
+): { raw: BucketFile; decoded: DecodedTimingFile } {
+    const metadata = trimDates(raw.metadata, options.keepLastDay);
+    return { raw: { ...raw, metadata }, decoded: trimRuns(decoded, metadata) };
+}
+
+/** The `?date=` pushdate, or `null` for the latest run. */
+export function parsePushdate(search: URLSearchParams): string | null {
+    const date = search.get('date');
+    return date !== null && isDateString(date) ? date : null;
+}
+
+/**
+ * The pushdate of the window after `lastDay`, the last day shown, or `null` for
+ * the latest run.
+ *
+ * The file starting on that day: it is trimmed off, so the window starts the
+ * day after. The latest run is yesterday's at best, so anything from then on is
+ * asked for without a date.
+ */
+export function newerPushdate(lastDay: string, today: string): string | null {
+    const pushdate = shiftDate(lastDay, WINDOW_DAYS - 1);
+    return pushdate >= shiftDate(today, -1) ? null : pushdate;
+}
 
 /**
  * `coverageOf`'s rows, put back into the order the page's own walk produced
@@ -983,7 +1068,7 @@ export interface DailyRate {
  * would shift by a day either side of a DST boundary.
  */
 export function dateOfDay(startTime: number, day: number): string {
-    return new Date((startTime + day * 86400) * 1000).toISOString().split('T')[0]!;
+    return new Date((startTime + day * SECONDS_PER_DAY) * 1000).toISOString().split('T')[0]!;
 }
 
 /**

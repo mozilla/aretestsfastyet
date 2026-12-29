@@ -71,8 +71,11 @@ import {
     filteredCell,
     formatDurationMs,
     issueFilterNotice,
+    newerPushdate,
     outcomeSignature,
+    parsePushdate,
     platformDisplayName,
+    trimEdgeDays,
     runtimeTitleFor,
     splitCellKey,
     summaryStats,
@@ -2341,4 +2344,49 @@ test('the synthetic placeholders are the exact strings the old page used', () =>
         'Failure details not recorded (likely Android or platform logging issue)'
     );
     assert.equal(CRASH_NO_SIGNATURE, 'Crash signature not recorded');
+});
+
+// --- the window links ------------------------------------------------------
+
+test('?date= is a pushdate, and anything else means the latest run', () => {
+    const parse = (search: string) => parsePushdate(new URLSearchParams(search));
+    assert.equal(parse('test=a.js&date=2026-12-09'), '2026-12-09');
+    assert.equal(parse('test=a.js'), null);
+    assert.equal(parse('test=a.js&date='), null);
+    assert.equal(parse('test=a.js&date=21days'), null);
+});
+
+test('the newer window starts the day after the last one shown, up to the latest run', () => {
+    // The file for 2026-12-09 covers 2026-11-19 on, less its first day.
+    assert.equal(newerPushdate('2026-11-19', '2026-12-29'), '2026-12-09');
+    assert.equal(newerPushdate('2026-12-08', '2026-12-29'), null);
+});
+
+test('trimming drops the first day, and the last one unless it is kept', () => {
+    // As many runs as the day's index, so a count tells which day it came from.
+    const file: DecodedTimingFile = {
+        ...decoded(XPCSHELL),
+        *runsOfTest() {
+            for (let day = 0; day < 21; day++) {
+                yield { index: day, day, count: day, status: 'PASS', statusId: 0 };
+            }
+        },
+    };
+    const latest = trimEdgeDays(XPCSHELL, file, { keepLastDay: true });
+    const older = trimEdgeDays(XPCSHELL, file, { keepLastDay: false });
+
+    const latestRuns = [...latest.decoded.runsOfTest(0)];
+    const olderRuns = [...older.decoded.runsOfTest(0)];
+    assert.equal(latestRuns.length, 20);
+    assert.equal(olderRuns.length, 19);
+
+    // The original day 1 is now day 0, and the dates have moved with it.
+    assert.equal(olderRuns[0]!.day, 0);
+    assert.equal(olderRuns[0]!.count, 1);
+    const { startTime, startDate } = older.raw.metadata;
+    assert.equal(startDate, dateOfDay(XPCSHELL.metadata.startTime, 1));
+    assert.equal(dateOfDay(startTime, 0), startDate);
+
+    assert.equal(latest.raw.metadata.endDate, dateOfDay(XPCSHELL.metadata.startTime, 20));
+    assert.equal(older.raw.metadata.endDate, dateOfDay(XPCSHELL.metadata.startTime, 19));
 });

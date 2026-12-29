@@ -319,40 +319,6 @@
             margin: 4px 0 0 0;
         }
 
-        /* The backfill control, inline in the heading beside the window it
-           extends. Sized to `.heading-window` next to it rather than to the
-           `<h1>`: it is context, not a title. Bordered rather than a bare
-           link, because it is the one thing in the heading that *acts* — the
-           path input aside — and a plain blue word there reads as a
-           breadcrumb. */
-        .backfill-button {
-            font-size: 12px;
-            font-family: inherit;
-            font-weight: normal;
-            color: #0066cc;
-            background: none;
-            border: 1px solid #d6e4f0;
-            border-radius: 3px;
-            padding: 1px 6px;
-            margin-left: 8px;
-            vertical-align: middle;
-            white-space: nowrap;
-            cursor: pointer;
-        }
-
-        .backfill-button:hover:not(:disabled) {
-            background: #f0f6fc;
-            border-color: #0066cc;
-        }
-
-        /* Disabled covers both "fetching" and "nothing older to fetch" — the
-           label says which, so the style only has to stop looking clickable. */
-        .backfill-button:disabled {
-            color: #bbb;
-            border-color: #eee;
-            cursor: default;
-        }
-
         .backfill-note {
             margin-left: 6px;
             font-size: 12px;
@@ -757,7 +723,7 @@
               a long time to find.
             -->
             <span class="heading-window" id="status-text"></span>
-            <button type="button" id="backfill-button" class="backfill-button"
+            <button type="button" id="backfill-button" class="window-button"
                     title="Fetch the previous run's aggregate and join it to this window">
                 ← load 20 more days
             </button>

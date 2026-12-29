@@ -445,3 +445,37 @@ a.dash-list-item:hover {
     font-size: 14px !important;
     font-weight: 400 !important;
 }
+
+/* The control that changes which days a page shows, inline beside the dates:
+   a button on tests.html, links on test.html. Sized to the dates next to it
+   rather than to a heading: it is context, not a title. Bordered rather than a
+   bare link, because it *acts*, and a plain blue word there reads as a
+   breadcrumb. */
+.window-button {
+    font-size: 12px;
+    font-family: inherit;
+    font-weight: normal;
+    color: #0066cc;
+    background: none;
+    border: 1px solid #d6e4f0;
+    border-radius: 3px;
+    padding: 1px 6px;
+    margin-left: 8px;
+    vertical-align: middle;
+    text-decoration: none;
+    white-space: nowrap;
+    cursor: pointer;
+}
+
+.window-button:hover:not(:disabled) {
+    background: #f0f6fc;
+    border-color: #0066cc;
+}
+
+/* Disabled covers both "fetching" and "nothing older to fetch" — the label
+   says which, so the style only has to stop looking clickable. */
+.window-button:disabled {
+    color: #bbb;
+    border-color: #eee;
+    cursor: default;
+}
